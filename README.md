@@ -25,6 +25,12 @@ Measured on **Apple M4 Pro** (macOS 26.3, 12-core CPU with 8 Performance cores, 
 - **`RoiMode::TemporalTracking`** (moving tag stream + periodic refresh, 100% recall / 0 FP): **1080p = `0.81 ms` (1,235 FPS, 28.0× vs CPU 8T)** | **4K = `1.82 ms` (551 FPS, 49.5× vs CPU 8T)**.
 - **Pipelined `detect_async()`** (depth 3 with zero-copy `SharedImageBuffer`): **1080p = `1.00 ms/frame` (1,001 FPS, 22.7× vs CPU 8T)** | **4K = `2.54 ms/frame` (394 FPS, 35.4× vs CPU 8T)**.
 
+**Stage by stage, GPU vs CPU** (real intermediate buffers and timings from one 1080p frame; [MP4](docs/media/pipeline_stages.mp4), regenerate with `scripts/render_pipeline_video.py`):
+
+![Each pipeline stage with its GPU and CPU time](docs/media/pipeline_stages.gif)
+
+**Compared with NAPA:** [NAPA](https://github.com/zwatx/NAPA), a sparse-sampling CPU detector, is faster than this library: on the same M4 Pro and the same scenes, one NAPA thread takes `0.19 ms` on the 1080p sparse scene against `1.35 ms` here (`0.83 ms` at `dec=2.0`), with equal accuracy. Full tables and caveats: [`benchmarks/napa_comparison_results.md`](benchmarks/napa_comparison_results.md).
+
 ---
 
 ## 2. 100% GPU-Resident 8-Stage Metal Pipeline
@@ -73,6 +79,9 @@ make -C benchmarks -j8 test-gpu
 
 # Run full CPU vs GPU benchmark suite
 make -C benchmarks -j8 bench-gpu
+
+# Compare against NAPA (downloads its GPL-3.0 source into benchmarks/build/napa)
+make -C benchmarks -j8 bench-napa
 ```
 
 ---

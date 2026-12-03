@@ -417,16 +417,18 @@ kernel void fit_quads_per_cluster(
     // =========================================================================
     threadgroup uint32_t s_xy[1024];
     threadgroup float    s_buf[1024];
-    threadgroup float    s_mx[256];
-    threadgroup float    s_my[256];
-    threadgroup float    s_mxx[256];
-    threadgroup float    s_myy[256];
-    threadgroup float    s_mxy[256];
+    threadgroup uint32_t s_raw_moments[5 * 256];
+    threadgroup float*   s_mx  = reinterpret_cast<threadgroup float*>(s_raw_moments + 0);
+    threadgroup float*   s_my  = reinterpret_cast<threadgroup float*>(s_raw_moments + 256);
+    threadgroup float*   s_mxx = reinterpret_cast<threadgroup float*>(s_raw_moments + 512);
+    threadgroup float*   s_myy = reinterpret_cast<threadgroup float*>(s_raw_moments + 768);
+    threadgroup float*   s_mxy = reinterpret_cast<threadgroup float*>(s_raw_moments + 1024);
 
     threadgroup float    s_sg_f[8];
     threadgroup uint32_t s_sg_u[8];
     threadgroup uint16_t s_maxima[16];
     threadgroup uint32_t s_num_maxima;
+    threadgroup float4   s_best_lines[4];
 
     // -------------------------------------------------------------------------
     // Phase 1 & 2: Order-Independent BBox, Polarity, & Bit-Exact Angular Ordering
@@ -567,12 +569,21 @@ kernel void fit_quads_per_cluster(
         cx_w = 0.25f * float(min_x2 + max_x2) + 0.5f;
         cy_w = 0.25f * float(min_y2 + max_y2) + 0.5f;
 
+        // Large cluster (span.count > 1024): accumulate exact order-independent per-bin
+        // centroids (sum_dx2, sum_dy2, count) into 1024 uniform angular bins — zero top-left bias!
+        // Reuses s_xy (sum_dx2), s_buf (sum_dy2), and s_raw_moments[0..1023] (count) in Phase 1/2.
+        threadgroup atomic_uint* s_bin_x = reinterpret_cast<threadgroup atomic_uint*>(s_xy);
+        threadgroup atomic_uint* s_bin_y = reinterpret_cast<threadgroup atomic_uint*>(s_buf);
+        threadgroup atomic_uint* s_bin_c = reinterpret_cast<threadgroup atomic_uint*>(s_raw_moments);
+
         for (uint32_t k = 0u; k < 4u; ++k) {
-            s_xy[tid + k * 256u] = 0xFFFFFFFFu;
+            uint32_t idx_b = tid + k * 256u;
+            atomic_store_explicit(&s_bin_x[idx_b], 0u, memory_order_relaxed);
+            atomic_store_explicit(&s_bin_y[idx_b], 0u, memory_order_relaxed);
+            atomic_store_explicit(&s_bin_c[idx_b], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup atomic_uint* s_xy_a = reinterpret_cast<threadgroup atomic_uint*>(s_xy);
         float local_dot = 0.0f;
 
         for (uint32_t i = tid; i < span.count; i += 256u) {
@@ -585,21 +596,28 @@ kernel void fit_quads_per_cluster(
             // (exact same positive y-down cross-product winding as s4_pseudo_angle).
             float ang = atan2(dy2, dx2) + 3.14159265f;
             uint32_t bin = uint32_t(clamp(int(ang * (1024.0f / 6.28318531f)), 0, 1023));
-            uint32_t xy = (uint32_t(ep.y2) << 16u) | uint32_t(ep.x2);
-            atomic_fetch_min_explicit(&s_xy_a[bin], xy, memory_order_relaxed);
+            atomic_fetch_add_explicit(&s_bin_x[bin], uint32_t(ep.x2) - min_x2, memory_order_relaxed);
+            atomic_fetch_add_explicit(&s_bin_y[bin], uint32_t(ep.y2) - min_y2, memory_order_relaxed);
+            atomic_fetch_add_explicit(&s_bin_c[bin], 1u, memory_order_relaxed);
         }
 
         const float total_dot = s4_tg_sum_f256(local_dot, sg_id, lane_id, s_sg_f);
         reversed_border = (total_dot < 0.0f);
 
-        // Compact non-empty bins in strictly ascending angular bin order (4 contiguous bins/thread).
+        // Compact non-empty bins in strictly ascending angular bin order (4 contiguous bins/thread),
+        // storing rounded unbiased per-bin centroid (mean_y2 << 16) | mean_x2.
         uint32_t r_bin[4];
         uint32_t cnt = 0u;
         const uint32_t bin_base = tid * 4u;
         for (uint32_t r = 0u; r < 4u; ++r) {
-            uint32_t v = s_xy[bin_base + r];
-            if (v != 0xFFFFFFFFu) {
-                r_bin[cnt++] = v;
+            uint32_t bidx = bin_base + r;
+            uint32_t bc = atomic_load_explicit(&s_bin_c[bidx], memory_order_relaxed);
+            if (bc > 0u) {
+                uint32_t sx = atomic_load_explicit(&s_bin_x[bidx], memory_order_relaxed);
+                uint32_t sy = atomic_load_explicit(&s_bin_y[bidx], memory_order_relaxed);
+                uint32_t mx2 = min_x2 + (sx + (bc >> 1u)) / bc;
+                uint32_t my2 = min_y2 + (sy + (bc >> 1u)) / bc;
+                r_bin[cnt++] = (my2 << 16u) | (mx2 & 0xFFFFu);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -775,6 +793,7 @@ kernel void fit_quads_per_cluster(
     // -------------------------------------------------------------------------
     const uint32_t total_tuples = (K * (K - 1u) * (K - 2u) * (K - 3u)) / 24u;
     float my_err = 1e30f;
+    float4 my_lines[4];
 
     if (tid < total_tuples) {
         uint32_t m0, m1, m2, m3;
@@ -787,18 +806,17 @@ kernel void fit_quads_per_cluster(
             uint32_t(s_maxima[m3])
         };
 
-        float4 lines[4];
         float err_sum = 0.0f;
         bool ok = true;
 
         for (uint32_t e = 0u; e < 4u; ++e) {
             float e_err = 0.0f, e_mse = 0.0f;
-            lines[e] = s4_fit_line(
+            my_lines[e] = s4_fit_line(
                 idx[e], idx[(e + 1u) & 3u], N, cx_w, cy_w,
                 s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
                 true, e_err, e_mse);
             if (e_mse > params.max_line_fit_mse ||
-                (lines[e].z == 0.0f && lines[e].w == 0.0f)) {
+                (my_lines[e].z == 0.0f && my_lines[e].w == 0.0f)) {
                 ok = false;
                 break;
             }
@@ -809,7 +827,7 @@ kernel void fit_quads_per_cluster(
             // Check all 4 adjacent edge normal angles against cos_critical_rad.
             for (uint32_t e = 0u; e < 4u; ++e) {
                 uint32_t en = (e + 1u) & 3u;
-                float d = lines[e].z * lines[en].z + lines[e].w * lines[en].w;
+                float d = my_lines[e].z * my_lines[en].z + my_lines[e].w * my_lines[en].w;
                 if (fabs(d) > params.cos_critical_rad) {
                     ok = false;
                     break;
@@ -845,10 +863,6 @@ kernel void fit_quads_per_cluster(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid != 0u) {
-        return;
-    }
-
     const float best_err = s_sg_f[0];
     const uint32_t best_tid = s_sg_u[0];
     if (best_err >= 1e29f || best_tid >= total_tuples) {
@@ -856,84 +870,90 @@ kernel void fit_quads_per_cluster(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 6: Final 4-Line Intersection, Geometric Validation, Scaling & Append
+    // Phase 6: Parallel 4-Line Intersection, Geometric Validation, Scaling & Append
+    // Winning thread publishes its already-fitted 4 lines (zero re-fitting!),
+    // then lanes 0..3 of SIMDgroup 0 intersect & validate all 4 corners in parallel.
     // -------------------------------------------------------------------------
-    uint32_t m0, m1, m2, m3;
-    s4_decode_comb4(best_tid, K, m0, m1, m2, m3);
-    uint32_t idx[4] = {
-        uint32_t(s_maxima[m0]),
-        uint32_t(s_maxima[m1]),
-        uint32_t(s_maxima[m2]),
-        uint32_t(s_maxima[m3])
-    };
+    if (tid == best_tid) {
+        s_best_lines[0] = my_lines[0];
+        s_best_lines[1] = my_lines[1];
+        s_best_lines[2] = my_lines[2];
+        s_best_lines[3] = my_lines[3];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float4 lines[4];
-    for (uint32_t e = 0u; e < 4u; ++e) {
-        float e_err = 0.0f, e_mse = 0.0f;
-        lines[e] = s4_fit_line(
-            idx[e], idx[(e + 1u) & 3u], N, cx_w, cy_w,
-            s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
-            true, e_err, e_mse);
-        if (e_mse > params.max_line_fit_mse) {
-            return;
-        }
+    if (sg_id != 0u) {
+        return;
     }
 
-    // Intersect adjacent lines e and (e+1)&3 (exact apriltag_quad_thresh.c formulation).
-    float px[4];
-    float py[4];
-    for (uint32_t e = 0u; e < 4u; ++e) {
+    float my_px = 0.0f;
+    float my_py = 0.0f;
+    bool lane_ok = true;
+
+    if (lane_id < 4u) {
+        uint32_t e  = lane_id;
         uint32_t en = (e + 1u) & 3u;
-        float A00 =  lines[e].w;
-        float A01 = -lines[en].w;
-        float A10 = -lines[e].z;
-        float A11 =  lines[en].z;
-        float B0  =  lines[en].x - lines[e].x;
-        float B1  =  lines[en].y - lines[e].y;
+        float4 le  = s_best_lines[e];
+        float4 len = s_best_lines[en];
+        float A00 =  le.w;
+        float A01 = -len.w;
+        float A10 = -le.z;
+        float A11 =  len.z;
+        float B0  =  len.x - le.x;
+        float B1  =  len.y - le.y;
         float det = A00 * A11 - A10 * A01;
         if (fabs(det) < 1e-3f) {
-            return;
-        }
-        float L0 = (A11 * B0 - A01 * B1) / det;
-        px[e] = lines[e].x + L0 * A00;
-        py[e] = lines[e].y + L0 * A10;
-        if (!isfinite(px[e]) || !isfinite(py[e])) {
-            return;
+            lane_ok = false;
+        } else {
+            float L0 = (A11 * B0 - A01 * B1) / det;
+            my_px = le.x + L0 * A00;
+            my_py = le.y + L0 * A10;
+            if (!isfinite(my_px) || !isfinite(my_py)) {
+                lane_ok = false;
+            }
         }
     }
 
-    // Validate convexity, positive y-down cross product (TL->TR->BR->BL), min side, & angles.
+    const float px1 = simd_shuffle(my_px, uint16_t((lane_id + 1u) & 3u));
+    const float py1 = simd_shuffle(my_py, uint16_t((lane_id + 1u) & 3u));
+    const float px2 = simd_shuffle(my_px, uint16_t((lane_id + 2u) & 3u));
+    const float py2 = simd_shuffle(my_py, uint16_t((lane_id + 2u) & 3u));
+
     const float min_side_sq = params.min_side_length * params.min_side_length;
-    for (uint32_t e = 0u; e < 4u; ++e) {
-        uint32_t e1 = (e + 1u) & 3u;
-        uint32_t e2 = (e + 2u) & 3u;
-        float dx1 = px[e1] - px[e];
-        float dy1 = py[e1] - py[e];
-        float dx2 = px[e2] - px[e1];
-        float dy2 = py[e2] - py[e1];
+    float shoelace = 0.0f;
+
+    if (lane_id < 4u && lane_ok) {
+        float dx1 = px1 - my_px;
+        float dy1 = py1 - my_py;
+        float dx2 = px2 - px1;
+        float dy2 = py2 - py1;
         float len1_sq = dx1 * dx1 + dy1 * dy1;
         float len2_sq = dx2 * dx2 + dy2 * dy2;
-        if (len1_sq < min_side_sq || len2_sq < min_side_sq) {
-            return;
-        }
-        // Positive cross product in y-down image coordinates (matches apriltag_quad_thresh.c L983)
         float cross = dx1 * dy2 - dy1 * dx2;
-        if (cross <= 0.0f) {
-            return;
+        if (len1_sq < min_side_sq || len2_sq < min_side_sq || cross <= 0.0f) {
+            lane_ok = false;
+        } else {
+            float cos_dtheta = (dx1 * dx2 + dy1 * dy2) * rsqrt(len1_sq * len2_sq);
+            if (fabs(cos_dtheta) > params.cos_critical_rad) {
+                lane_ok = false;
+            }
         }
-        float cos_dtheta = (dx1 * dx2 + dy1 * dy2) * rsqrt(len1_sq * len2_sq);
-        if (fabs(cos_dtheta) > params.cos_critical_rad) {
-            return;
-        }
+        shoelace = 0.5f * (my_px * py1 - my_py * px1);
     }
 
-    // Signed shoelace area (positive for positive cross-product winding).
-    float area_work = 0.5f * (
-        (px[0] * py[1] - py[0] * px[1]) +
-        (px[1] * py[2] - py[1] * px[2]) +
-        (px[2] * py[3] - py[2] * px[3]) +
-        (px[3] * py[0] - py[3] * px[0]));
-    if (area_work < 0.95f * min_side_sq) {
+    const bool all_ok = simd_all(lane_ok);
+    const float area_work = simd_sum(shoelace);
+
+    const float c0x = simd_shuffle(my_px, 0u);
+    const float c0y = simd_shuffle(my_py, 0u);
+    const float c1x = simd_shuffle(my_px, 1u);
+    const float c1y = simd_shuffle(my_py, 1u);
+    const float c2x = simd_shuffle(my_px, 2u);
+    const float c2y = simd_shuffle(my_py, 2u);
+    const float c3x = simd_shuffle(my_px, 3u);
+    const float c3y = simd_shuffle(my_py, 3u);
+
+    if (lane_id != 0u || !all_ok || area_work < 0.95f * min_side_sq) {
         return;
     }
 
@@ -944,18 +964,21 @@ kernel void fit_quads_per_cluster(
     uint32_t qidx = atomic_fetch_add_explicit(a_cnt, 1u, memory_order_relaxed);
     if (qidx < params.max_quads) {
         GpuCandidateQuad q;
-        for (uint32_t e = 0u; e < 4u; ++e) {
-            q.corners[2u * e + 0u] = px[e] * scale;
-            q.corners[2u * e + 1u] = py[e] * scale;
-        }
+        q.corners[0]  = c0x * scale;
+        q.corners[1]  = c0y * scale;
+        q.corners[2]  = c1x * scale;
+        q.corners[3]  = c1y * scale;
+        q.corners[4]  = c2x * scale;
+        q.corners[5]  = c2y * scale;
+        q.corners[6]  = c3x * scale;
+        q.corners[7]  = c3y * scale;
         q.area        = area_work * scale * scale;
         q.line_mse    = best_err / float(N);
         q.cluster_idx = tgid;
         q.flags       = GPU_APRILTAG_FLAG_VALID | (reversed_border ? GPU_APRILTAG_FLAG_REVERSED_BORDER : 0u);
-        q._pad[0]     = 0.0f;
-        q._pad[1]     = 0.0f;
-        q._pad[2]     = 0.0f;
-        q._pad[3]     = 0.0f;
+        for (uint32_t c = 0u; c < 12u; ++c) {
+            q.corner_cov[c] = 0.0f;
+        }
         candidate_quads[qidx] = q;
     } else {
         device atomic_uint* a_ovf = reinterpret_cast<device atomic_uint*>(&counters->overflow_flags);

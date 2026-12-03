@@ -461,7 +461,9 @@ int main(int argc, char** argv) {
     std::string cpu_csv_path = "benchmarks/cpu_baseline_results.csv";
     std::string shader_dir;
     bool use_shared_buffer = true;
-    bool enable_profiling = true;
+    // Per-stage profiling splits the frame into one command buffer per stage, which
+    // inflates latency; keep it off for headline numbers (enable with --profile).
+    bool enable_profiling = false;
     int warmup_iters = 5;
     int min_timed = 15;
     int max_timed = 80;
@@ -478,6 +480,8 @@ int main(int argc, char** argv) {
             shader_dir = argv[++i];
         } else if (arg == "--host-view") {
             use_shared_buffer = false;
+        } else if (arg == "--profile") {
+            enable_profiling = true;
         } else if (arg == "--no-profile") {
             enable_profiling = false;
         } else if (arg == "--warmup" && i + 1 < argc) {

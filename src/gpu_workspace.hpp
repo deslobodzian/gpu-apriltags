@@ -47,7 +47,6 @@ struct GpuFrameSlot {
   id<MTLBuffer> uf_parent = nil;            // work_w * work_h * 4
   id<MTLBuffer> uf_size = nil;              // work_w * work_h * 4
   id<MTLBuffer> root_to_blob = nil;         // work_w * work_h * 2
-  id<MTLBuffer> blob_extents = nil;         // max_blobs * sizeof(GpuBlobExtent)
   id<MTLBuffer> edge_points = nil;          // max_edge_points * sizeof(GpuEdgePoint)
   id<MTLBuffer> sort_keys_a = nil;          // max_edge_points * 4
   id<MTLBuffer> sort_keys_b = nil;          // (max_edge_points + 1) * 4 (reused as run_starts)

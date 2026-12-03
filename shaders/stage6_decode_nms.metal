@@ -218,6 +218,152 @@ static inline bool s6_solve_graymodel(
   return isfinite(C_out[2]);
 }
 
+static inline bool s6_has_distortion(constant GpuFrameParams& params)
+{
+  return (params.distortion_model != GPU_APRILTAG_DISTORTION_NONE) &&
+         (params.cam_fx > 1e-3f) && (params.cam_fy > 1e-3f);
+}
+
+static inline float2 s6_distort(constant GpuFrameParams& params, float2 u_px)
+{
+  if (!s6_has_distortion(params)) {
+    return u_px;
+  }
+  const float fx = params.cam_fx;
+  const float fy = params.cam_fy;
+  const float cx = params.cam_cx;
+  const float cy = params.cam_cy;
+  const float x = (u_px.x - cx) / fx;
+  const float y = (u_px.y - cy) / fy;
+  float xd = x;
+  float yd = y;
+
+  if (params.distortion_model == GPU_APRILTAG_DISTORTION_BROWN_CONRADY) {
+    const float r2 = x * x + y * y;
+    const float r4 = r2 * r2;
+    const float r6 = r4 * r2;
+    const float num = 1.0f + params.cam_k1 * r2 + params.cam_k2 * r4 + params.cam_k3 * r6;
+    float den = 1.0f + params.cam_k4 * r2 + params.cam_k5 * r4 + params.cam_k6 * r6;
+    if (fabs(den) < 1e-6f) den = (den >= 0.0f) ? 1e-6f : -1e-6f;
+    const float K = num / den;
+    const float xy = x * y;
+    xd = x * K + 2.0f * params.cam_p1 * xy + params.cam_p2 * (r2 + 2.0f * x * x);
+    yd = y * K + params.cam_p1 * (r2 + 2.0f * y * y) + 2.0f * params.cam_p2 * xy;
+  } else if (params.distortion_model == GPU_APRILTAG_DISTORTION_KANNALA_BRANDT) {
+    const float r = sqrt(x * x + y * y);
+    if (r >= 1e-5f) {
+      const float th = atan(r);
+      const float t2 = th * th;
+      const float t4 = t2 * t2;
+      const float t6 = t4 * t2;
+      const float t8 = t4 * t4;
+      const float th_d = th * (1.0f + params.cam_k1 * t2 + params.cam_k2 * t4 +
+                               params.cam_k3 * t6 + params.cam_k4 * t8);
+      const float s = th_d / r;
+      xd = s * x;
+      yd = s * y;
+    }
+  }
+  return float2(fx * xd + cx, fy * yd + cy);
+}
+
+static inline float2 s6_undistort(constant GpuFrameParams& params, float2 d_px)
+{
+  if (!s6_has_distortion(params)) {
+    return d_px;
+  }
+  const float fx = params.cam_fx;
+  const float fy = params.cam_fy;
+  const float cx = params.cam_cx;
+  const float cy = params.cam_cy;
+  const float xd = (d_px.x - cx) / fx;
+  const float yd = (d_px.y - cy) / fy;
+
+  if (params.distortion_model == GPU_APRILTAG_DISTORTION_KANNALA_BRANDT) {
+    const float rd = sqrt(xd * xd + yd * yd);
+    if (rd < 1e-6f) return d_px;
+    float th = min(rd, 1.45f);
+    for (int iter = 0; iter < 6; ++iter) {
+      float t2 = th * th;
+      float t4 = t2 * t2;
+      float t6 = t4 * t2;
+      float t8 = t4 * t4;
+      float f  = th * (1.0f + params.cam_k1 * t2 + params.cam_k2 * t4 +
+                       params.cam_k3 * t6 + params.cam_k4 * t8) - rd;
+      float df = 1.0f + 3.0f * params.cam_k1 * t2 + 5.0f * params.cam_k2 * t4 +
+                 7.0f * params.cam_k3 * t6 + 9.0f * params.cam_k4 * t8;
+      float dt = f / max(fabs(df), 1e-5f);
+      th = clamp(th - dt, 0.0f, 1.52f);
+      if (fabs(dt) < 1e-6f) break;
+    }
+    float scale = tan(th) / rd;
+    return float2(fx * (xd * scale) + cx, fy * (yd * scale) + cy);
+  }
+
+  float x = xd;
+  float y = yd;
+  for (int iter = 0; iter < 6; ++iter) {
+    float r2 = x * x + y * y;
+    float r4 = r2 * r2;
+    float r6 = r4 * r2;
+    float num = 1.0f + params.cam_k1 * r2 + params.cam_k2 * r4 + params.cam_k3 * r6;
+    float den = 1.0f + params.cam_k4 * r2 + params.cam_k5 * r4 + params.cam_k6 * r6;
+    if (fabs(den) < 1e-6f) break;
+    float inv_den = 1.0f / den;
+    float K = num * inv_den;
+    float dnum = params.cam_k1 + 2.0f * params.cam_k2 * r2 + 3.0f * params.cam_k3 * r4;
+    float dden = params.cam_k4 + 2.0f * params.cam_k5 * r2 + 3.0f * params.cam_k6 * r4;
+    float dK_dr2 = (dnum * den - num * dden) * (inv_den * inv_den);
+    float xy = x * y;
+    float fx_v = x * K + 2.0f * params.cam_p1 * xy + params.cam_p2 * (r2 + 2.0f * x * x) - xd;
+    float fy_v = y * K + params.cam_p1 * (r2 + 2.0f * y * y) + 2.0f * params.cam_p2 * xy - yd;
+    float j00 = K + 2.0f * x * x * dK_dr2 + 2.0f * params.cam_p1 * y + 6.0f * params.cam_p2 * x;
+    float j01 =     2.0f * xy    * dK_dr2 + 2.0f * params.cam_p1 * x + 2.0f * params.cam_p2 * y;
+    float j11 = K + 2.0f * y * y * dK_dr2 + 6.0f * params.cam_p1 * y + 2.0f * params.cam_p2 * x;
+    float det = j00 * j11 - j01 * j01;
+    if (fabs(det) < 1e-7f) break;
+    float inv_det = 1.0f / det;
+    float dx = ( j11 * fx_v - j01 * fy_v) * inv_det;
+    float dy = (-j01 * fx_v + j00 * fy_v) * inv_det;
+    float step_sq = dx * dx + dy * dy;
+    if (step_sq > 0.25f) {
+      float damp = 0.5f * rsqrt(step_sq);
+      dx *= damp;
+      dy *= damp;
+    }
+    x -= dx;
+    y -= dy;
+    if (step_sq < 1e-12f) break;
+  }
+  return float2(fx * x + cx, fy * y + cy);
+}
+
+// Check whether exactly 3 error bits in diff_mask form a single 8-connected cluster in tag grid coords.
+static inline bool s6_is_8connected_3bit(
+    uint64_t diff_mask,
+    uint nbits,
+    device const int8_t* bit_x,
+    device const int8_t* bit_y)
+{
+  int bx[3];
+  int by[3];
+  uint64_t m = diff_mask;
+  for (uint k = 0u; k < 3u; ++k) {
+    if (m == 0ull) return false;
+    uint pos = uint(ctz(m));
+    m &= (m - 1ull);
+    if (pos >= nbits) return false;
+    uint b = nbits - 1u - pos;
+    bx[k] = int(bit_x[b]);
+    by[k] = int(bit_y[b]);
+  }
+  int adj = 0;
+  if (abs(bx[0] - bx[1]) <= 1 && abs(by[0] - by[1]) <= 1) adj++;
+  if (abs(bx[0] - bx[2]) <= 1 && abs(by[0] - by[2]) <= 1) adj++;
+  if (abs(bx[1] - bx[2]) <= 1 && abs(by[1] - by[2]) <= 1) adj++;
+  return adj >= 2;
+}
+
 // Rotate packed codeword by 90 degrees using GpuTagFamilyDesc::rot90_perm[].
 // Bit i = 0 is MSB (bit pos nbits - 1), i = nbits - 1 is LSB (bit pos 0).
 // Contract (docs/kernel_abi.md §4.3): new_bit[i] = old_bit[rot90_perm[i]].
@@ -257,6 +403,10 @@ kernel void decode_candidate_quads(
   }
 
   threadgroup float    s_H[9];
+  threadgroup float    s_H_sample[9];
+  threadgroup float2   s_quad_pts[4];
+  threadgroup float3   s_quad_cov[4];
+  threadgroup uint     s_quad_has_cov;
   threadgroup uint     s_quad_ok;
   threadgroup uint     s_quad_reversed;
   threadgroup float    s_gm[2][18];      // 2 SIMD groups x (9 white + 9 black)
@@ -264,16 +414,21 @@ kernel void decode_candidate_quads(
   threadgroup float    s_black_C[3];
   threadgroup uint     s_gm_ok[2];
   threadgroup float    s_grid[S6_MAX_GRID_CELLS];
+  threadgroup float    s_llr_rot[4][64]; // normalized soft bit LLRs for all 4 rotations
   threadgroup uint     s_code_lo[2];
   threadgroup uint     s_code_hi[2];
   threadgroup float    s_scores[2][4];   // [simd_gid][ws, wc, bs, bc]
   threadgroup uint64_t s_rcodes[4];
   threadgroup float    s_margin;
   threadgroup uint     s_fam_continue;
-  threadgroup uint     s_sg_best[2];
+  threadgroup float    s_sg_best_soft[2];
+  threadgroup uint     s_sg_best_meta[2];
 
-  // Step 6a: Thread 0 loads quad corners, ensures positive y-down orientation
-  // (matching quad_update_homographies), and computes exact FP32 homography H.
+  const bool use_dist = s6_has_distortion(params);
+
+  // Step 6a: Thread 0 loads quad corners & covariances, ensures positive y-down orientation
+  // (matching quad_update_homographies), and computes exact FP32 homography H (and undistorted
+  // sampling homography s_H_sample when lens distortion is enabled).
   if (lid == 0u) {
     GpuCandidateQuad q = candidate_quads[tg_id];
     float2 p0 = float2(q.corners[0], q.corners[1]);
@@ -281,16 +436,41 @@ kernel void decode_candidate_quads(
     float2 p2 = float2(q.corners[4], q.corners[5]);
     float2 p3 = float2(q.corners[6], q.corners[7]);
 
+    float3 c0 = float3(q.corner_cov[0], q.corner_cov[1], q.corner_cov[2]);
+    float3 c1 = float3(q.corner_cov[3], q.corner_cov[4], q.corner_cov[5]);
+    float3 c2 = float3(q.corner_cov[6], q.corner_cov[7], q.corner_cov[8]);
+    float3 c3 = float3(q.corner_cov[9], q.corner_cov[10], q.corner_cov[11]);
+
     float double_area = s6_cross2(p0, p1) + s6_cross2(p1, p2) +
                         s6_cross2(p2, p3) + s6_cross2(p3, p0);
     // Ensure orientation-preserving map from canonical [-1, 1]^2 (double_area > 0).
     if (double_area < 0.0f) {
       float2 t0 = p0; p0 = p3; p3 = t0;
       float2 t1 = p1; p1 = p2; p2 = t1;
+      float3 tc0 = c0; c0 = c3; c3 = tc0;
+      float3 tc1 = c1; c1 = c2; c2 = tc1;
     }
 
+    s_quad_pts[0] = p0; s_quad_pts[1] = p1; s_quad_pts[2] = p2; s_quad_pts[3] = p3;
+    s_quad_cov[0] = c0; s_quad_cov[1] = c1; s_quad_cov[2] = c2; s_quad_cov[3] = c3;
+    s_quad_has_cov = ((q.flags & GPU_APRILTAG_FLAG_HAS_CORNER_COV) != 0u) ? 1u : 0u;
     s_quad_reversed = (q.flags & GPU_APRILTAG_FLAG_REVERSED_BORDER) != 0u ? 1u : 0u;
-    s_quad_ok = (fabs(double_area) >= 1.0f && s6_compute_homography(p0, p1, p2, p3, s_H)) ? 1u : 0u;
+
+    bool ok = (fabs(double_area) >= 1.0f) && s6_compute_homography(p0, p1, p2, p3, s_H);
+    if (ok) {
+      if (use_dist) {
+        float2 u0 = s6_undistort(params, p0);
+        float2 u1 = s6_undistort(params, p1);
+        float2 u2 = s6_undistort(params, p2);
+        float2 u3 = s6_undistort(params, p3);
+        if (!s6_compute_homography(u0, u1, u2, u3, s_H_sample)) {
+          for (uint k = 0u; k < 9u; ++k) s_H_sample[k] = s_H[k];
+        }
+      } else {
+        for (uint k = 0u; k < 9u; ++k) s_H_sample[k] = s_H[k];
+      }
+    }
+    s_quad_ok = ok ? 1u : 0u;
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -347,14 +527,17 @@ kernel void decode_candidate_quads(
 
       float tagx = (2.0f * bx - fwb) * inv_wb;
       float tagy = (2.0f * by - fwb) * inv_wb;
-      float2 img_p = s6_project(s_H, tagx, tagy);
+      float2 img_p = s6_project(s_H_sample, tagx, tagy);
+      if (use_dist) {
+        img_p = s6_distort(params, img_p);
+      }
 
-      int ix = int(floor(img_p.x));
-      int iy = int(floor(img_p.y));
-      if (ix < 0 || iy < 0 || ix >= int(params.full_width) || iy >= int(params.full_height)) {
+      // Bilinear interpolation for border graymodel sampling (eliminates nearest-neighbor aliasing).
+      float v = s6_sample_bilinear(
+          full_gray, params.full_width, params.full_height, params.full_stride, img_p.x, img_p.y);
+      if (v < 0.0f) {
         continue;
       }
-      float v = float(full_gray[uint(iy) * params.full_stride + uint(ix)]);
 
       if (is_white) {
         wa00 += tagx * tagx;
@@ -437,6 +620,7 @@ kernel void decode_candidate_quads(
     int gx = -1;
     int gy = -1;
     float my_raw_val = 0.0f;
+    float my_contrast = 4.0f;
 
     if (lid < nbits) {
       int bitx = int(family_descs[fidx].bit_x[lid]);
@@ -444,7 +628,10 @@ kernel void decode_candidate_quads(
       float tagx = (2.0f * (float(bitx) + 0.5f) - fwb) * inv_wb;
       float tagy = (2.0f * (float(bity) + 0.5f) - fwb) * inv_wb;
 
-      float2 img_p = s6_project(s_H, tagx, tagy);
+      float2 img_p = s6_project(s_H_sample, tagx, tagy);
+      if (use_dist) {
+        img_p = s6_distort(params, img_p);
+      }
       float v = s6_sample_bilinear(
           full_gray, params.full_width, params.full_height, params.full_stride, img_p.x, img_p.y);
 
@@ -453,6 +640,7 @@ kernel void decode_candidate_quads(
         float bv = s_black_C[0] * tagx + s_black_C[1] * tagy + s_black_C[2];
         float thresh = 0.5f * (wv + bv);
         my_raw_val = v - thresh;
+        my_contrast = max(fabs(wv - bv), 4.0f);
       }
 
       gx = bitx - min_coord;
@@ -479,6 +667,9 @@ kernel void decode_candidate_quads(
         if (gy + 1 < int(tw)) lap -= s_grid[uint(gy + 1) * tw + uint(gx)];
         val = center + params.decode_sharpening * lap;
       }
+
+      // Normalized soft bit LLR in [-1, +1]: (2*y - (w + b)) / max(|w - b|, eps)
+      s_llr_rot[0][lid] = clamp((2.0f * val) / my_contrast, -1.0f, 1.0f);
 
       if (val > 0.0f) {
         my_bit = 1ull << (nbits - 1u - lid);
@@ -507,6 +698,22 @@ kernel void decode_candidate_quads(
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Precompute rotated soft LLR vectors for rotations 1, 2, 3 in parallel.
+    if (lid < nbits) {
+      uint p1 = uint(family_descs[fidx].rot90_perm[lid]);
+      s_llr_rot[1][lid] = s_llr_rot[0][p1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < nbits) {
+      uint p1 = uint(family_descs[fidx].rot90_perm[lid]);
+      s_llr_rot[2][lid] = s_llr_rot[1][p1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < nbits) {
+      uint p1 = uint(family_descs[fidx].rot90_perm[lid]);
+      s_llr_rot[3][lid] = s_llr_rot[2][p1];
+    }
 
     if (lid == 0u) {
       float tot_ws = s_scores[0][0] + s_scores[1][0];
@@ -541,51 +748,98 @@ kernel void decode_candidate_quads(
     }
 
     // -----------------------------------------------------------------------
-    // Step 6d: 64-thread parallel Hamming search across all 4 rotations
+    // Step 6d: 2-Stage Soft-Decision LLR Decode + 8-Connected 3-Bit Occlusion Gate
+    //   Stage 1: Fast bit-packed uint64_t Hamming scan shortlists h <= shortlist_h.
+    //   Stage 2: Normalized soft LLR correlation ranks shortlisted codewords and
+    //            applies the 8-connected 3-bit cluster gate for high-distance families.
     // -----------------------------------------------------------------------
     uint fam_min_h = family_descs[fidx].min_hamming;
     uint max_corr  = (fam_min_h > 0u) ? ((fam_min_h - 1u) / 2u) : params.max_hamming;
     uint max_h     = min(params.max_hamming, max_corr);
+    uint shortlist_h = max(max_h + 2u, 5u);
+    if (fam_min_h > 1u) {
+      shortlist_h = min(shortlist_h, fam_min_h / 2u);
+    }
+    shortlist_h = max(shortlist_h, max_h);
+    const bool allow_3bit_cluster =
+        (params.allow_contiguous_3bit != 0u) && (fam_min_h >= 11u) && (max_corr >= 3u);
 
-    uint64_t rc0 = s_rcodes[0];
-    uint64_t rc1 = s_rcodes[1];
-    uint64_t rc2 = s_rcodes[2];
-    uint64_t rc3 = s_rcodes[3];
+    uint64_t rcs[4] = { s_rcodes[0], s_rcodes[1], s_rcodes[2], s_rcodes[3] };
     uint code_base = family_descs[fidx].code_offset;
 
-    // Pack (hamming << 24) | (id << 2) | rot into uint32 for single-instruction simd_min.
-    uint best_key = 0xFFFFFFFFu;
+    float best_soft = -1e30f;
+    uint  best_meta = 0xFFFFFFFFu;
+
     for (uint idx = lid; idx < ncodes; idx += 64u) {
       uint64_t ref = family_codes[code_base + idx];
-      uint h0 = uint(popcount(rc0 ^ ref));
-      uint h1 = uint(popcount(rc1 ^ ref));
-      uint h2 = uint(popcount(rc2 ^ ref));
-      uint h3 = uint(popcount(rc3 ^ ref));
+      uint hs[4] = {
+        uint(popcount(rcs[0] ^ ref)),
+        uint(popcount(rcs[1] ^ ref)),
+        uint(popcount(rcs[2] ^ ref)),
+        uint(popcount(rcs[3] ^ ref))
+      };
 
-      uint h = h0;
-      uint rot = 0u;
-      if (h1 < h) { h = h1; rot = 1u; }
-      if (h2 < h) { h = h2; rot = 2u; }
-      if (h3 < h) { h = h3; rot = 3u; }
+      uint h_min = min(min(hs[0], hs[1]), min(hs[2], hs[3]));
+      if (h_min > shortlist_h) {
+        continue;
+      }
 
-      if (h <= max_h) {
-        uint key = (h << 24) | (idx << 2) | rot;
-        best_key = min(best_key, key);
+      for (uint r = 0u; r < 4u; ++r) {
+        uint h = hs[r];
+        if (h > shortlist_h) continue;
+
+        bool accept = (h <= max_h);
+        bool is_3bit_gate = false;
+        if (!accept && h == 3u && allow_3bit_cluster) {
+          if (s6_is_8connected_3bit(rcs[r] ^ ref, nbits,
+                                    family_descs[fidx].bit_x, family_descs[fidx].bit_y)) {
+            accept = true;
+            is_3bit_gate = true;
+          }
+        }
+        if (!accept) continue;
+
+        float soft = 0.0f;
+        for (uint b = 0u; b < nbits; ++b) {
+          float sb = (((ref >> (nbits - 1u - b)) & 1ull) != 0ull) ? 1.0f : -1.0f;
+          soft += sb * s_llr_rot[r][b];
+        }
+        if (is_3bit_gate && soft < 0.55f * float(nbits)) {
+          continue;
+        }
+
+        uint meta = (h << 24) | (idx << 2) | r;
+        if (soft > best_soft || (soft == best_soft && meta < best_meta)) {
+          best_soft = soft;
+          best_meta = meta;
+        }
       }
     }
 
-    uint sg_best = simd_min(best_key);
+    float sg_max_soft = simd_max(best_soft);
+    uint cand_meta = (best_meta != 0xFFFFFFFFu && best_soft == sg_max_soft) ? best_meta : 0xFFFFFFFFu;
+    uint sg_best_meta = simd_min(cand_meta);
     if (simd_lane == 0u) {
-      s_sg_best[simd_gid] = sg_best;
+      s_sg_best_soft[simd_gid] = (sg_best_meta != 0xFFFFFFFFu) ? sg_max_soft : -1e30f;
+      s_sg_best_meta[simd_gid] = sg_best_meta;
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // -----------------------------------------------------------------------
-    // Step 6e: Canonical homography & CCW corners, atomic detection append
+    // Step 6e: Canonical homography, CCW corners, rotated covariances & append
     // -----------------------------------------------------------------------
     if (lid == 0u) {
-      uint best = min(s_sg_best[0], s_sg_best[1]);
+      uint best = 0xFFFFFFFFu;
+      if (s_sg_best_meta[0] != 0xFFFFFFFFu || s_sg_best_meta[1] != 0xFFFFFFFFu) {
+        if (s_sg_best_soft[0] > s_sg_best_soft[1]) {
+          best = s_sg_best_meta[0];
+        } else if (s_sg_best_soft[1] > s_sg_best_soft[0]) {
+          best = s_sg_best_meta[1];
+        } else {
+          best = min(s_sg_best_meta[0], s_sg_best_meta[1]);
+        }
+      }
       if (best != 0xFFFFFFFFu) {
         uint best_h   = best >> 24;
         uint best_id  = (best >> 2) & 0x3FFFFFu;
@@ -610,14 +864,25 @@ kernel void decode_candidate_quads(
         H_det[7] = -s_rot * s_H[6] + c_rot * s_H[7];
         H_det[8] = s_H[8]; // 1.0f
 
-        float2 center = s6_project_priv(H_det,  0.0f,  0.0f);
-        // Official AprilTag 3 CCW corner ordering (apriltag.c L1002-1012):
-        //   p[0] = H(-1, +1) [BL], p[1] = H(+1, +1) [BR],
-        //   p[2] = H(+1, -1) [TR], p[3] = H(-1, -1) [TL]
-        float2 c0 = s6_project_priv(H_det, -1.0f,  1.0f);
-        float2 c1 = s6_project_priv(H_det,  1.0f,  1.0f);
-        float2 c2 = s6_project_priv(H_det,  1.0f, -1.0f);
-        float2 c3 = s6_project_priv(H_det, -1.0f, -1.0f);
+        float2 center;
+        float2 c0, c1, c2, c3;
+        if (use_dist) {
+          // Exact distorted corners matching canonical CCW order and distorted center.
+          c0 = s_quad_pts[(3u + best_rot - 0u) & 3u];
+          c1 = s_quad_pts[(3u + best_rot - 1u) & 3u];
+          c2 = s_quad_pts[(3u + best_rot - 2u) & 3u];
+          c3 = s_quad_pts[(3u + best_rot - 3u) & 3u];
+          center = s6_distort(params, s6_project(s_H_sample, 0.0f, 0.0f));
+        } else {
+          center = s6_project_priv(H_det,  0.0f,  0.0f);
+          // Official AprilTag 3 CCW corner ordering (apriltag.c L1002-1012):
+          //   p[0] = H(-1, +1) [BL], p[1] = H(+1, +1) [BR],
+          //   p[2] = H(+1, -1) [TR], p[3] = H(-1, -1) [TL]
+          c0 = s6_project_priv(H_det, -1.0f,  1.0f);
+          c1 = s6_project_priv(H_det,  1.0f,  1.0f);
+          c2 = s6_project_priv(H_det,  1.0f, -1.0f);
+          c3 = s6_project_priv(H_det, -1.0f, -1.0f);
+        }
 
         device atomic_uint* raw_cnt_ptr =
             reinterpret_cast<device atomic_uint*>(&counters->raw_detection_count);
@@ -639,9 +904,22 @@ kernel void decode_candidate_quads(
           for (uint k = 0u; k < 9u; ++k) {
             det.homography[k] = H_det[k];
           }
-          det.valid  = 1u;
-          det._pad[0] = 0u;
-          det._pad[1] = 0u;
+          det.valid     = 1u;
+          det.cov_valid = s_quad_has_cov;
+          det._pad0     = 0u;
+          if (s_quad_has_cov != 0u) {
+            for (uint k = 0u; k < 4u; ++k) {
+              uint src = (3u + best_rot - k) & 3u;
+              float3 cv = s_quad_cov[src];
+              det.corner_cov[3u * k + 0u] = cv.x;
+              det.corner_cov[3u * k + 1u] = cv.y;
+              det.corner_cov[3u * k + 2u] = cv.z;
+            }
+          } else {
+            for (uint k = 0u; k < 12u; ++k) {
+              det.corner_cov[k] = 0.0f;
+            }
+          }
           detections[slot] = det;
         } else {
           device atomic_uint* ovf_ptr =

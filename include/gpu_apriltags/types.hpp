@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,32 @@ struct RoiRect {
   uint32_t height = 0;
 };
 
+// Lens distortion model for optional calibrated edge refinement & decoding.
+enum class DistortionModel : uint32_t {
+  None = 0,
+  BrownConrady = 1,
+  KannalaBrandt = 2,
+};
+
+// Camera intrinsics & distortion parameters (default DistortionModel::None).
+struct CameraIntrinsics {
+  DistortionModel model = DistortionModel::None;
+  float fx = 0.0f;
+  float fy = 0.0f;
+  float cx = 0.0f;
+  float cy = 0.0f;
+  // Brown-Conrady: k1, k2, p1, p2, k3, k4, k5, k6.
+  // Kannala-Brandt fisheye: k1, k2, k3, k4 (p1, p2, k5, k6 ignored).
+  float k1 = 0.0f;
+  float k2 = 0.0f;
+  float p1 = 0.0f;
+  float p2 = 0.0f;
+  float k3 = 0.0f;
+  float k4 = 0.0f;
+  float k5 = 0.0f;
+  float k6 = 0.0f;
+};
+
 // Non-owning view of an 8-bit single-channel grayscale image.
 struct ImageView {
   const uint8_t* data = nullptr;
@@ -102,6 +129,10 @@ struct DetectorConfig {
   // Maximum bit errors corrected during Hamming decoding.
   uint32_t max_hamming = 2;
 
+  // Accept a 3-bit error on families with min_hamming >= 11 (e.g. tag36h11)
+  // when the 3 corrupted payload bits form a single 8-connected occlusion cluster.
+  bool allow_contiguous_3bit = true;
+
   // Minimum white-black intensity difference in a 4x4 adaptive threshold block.
   uint32_t min_white_black_diff = 5;
 
@@ -123,18 +154,30 @@ struct DetectorConfig {
   // Minimum bit decision margin required to accept a decoded tag.
   float min_decision_margin = 15.0f;
 
-  // Pre-allocation resolution hint (buffers grow automatically if exceeded).
-  uint32_t max_width = 3840;
-  uint32_t max_height = 2160;
+  // Optional pre-allocation resolution hint (0 = lazy allocation on first frame;
+  // buffers grow automatically if exceeded).
+  uint32_t max_width = 0;
+  uint32_t max_height = 0;
 
   // Ring-buffer depth for pipelined asynchronous execution (1..3).
   uint32_t inflight_frames = 2;
 
+  // Optional camera calibration for distortion-aware Stage 5/6 edge fitting & decoding.
+  // Default model is DistortionModel::None (zero overhead, bit-compatible with uncalibrated path).
+  CameraIntrinsics camera{};
+
   // Stage 0 feasible-region / ROI preprocessing settings.
   RoiConfig roi{};
 
-  // Enable per-stage GPU timing & counter telemetry (adds minimal overhead).
+  // Enable per-stage GPU timing telemetry (FrameStats::timings). Each stage is
+  // submitted as its own command buffer and waited on, so per-frame latency is
+  // higher than in normal single-command-buffer operation: use for analysis only.
   bool enable_profiling = false;
+
+  // Copy intermediate GPU buffers (tile mask, threshold image, component labels,
+  // edge points, candidate quads) back to the CPU into DetectionResult::debug.
+  // Slow; intended for visualization and debugging only.
+  bool capture_debug_buffers = false;
 
   // Optional path to directory containing .metal shader files.
   // Empty uses built-in embedded MSL sources (or precompiled metallib if present).
@@ -158,6 +201,10 @@ struct TagDetection {
 
   // Row-major 3x3 homography mapping canonical [-1, 1]^2 -> image pixels.
   std::array<float, 9> homography{};
+
+  // Per-corner 2x2 covariance [sxx, sxy, syy] in pixel^2 (CCW corner order).
+  std::array<std::array<float, 3>, 4> corner_cov{};
+  bool has_corner_cov = false;
 };
 
 // Detailed timing breakdown for a single frame (milliseconds).
@@ -193,10 +240,34 @@ struct FrameStats {
   }
 };
 
+// CPU copies of intermediate GPU buffers (DetectorConfig::capture_debug_buffers).
+struct DebugCapture {
+  // Working (decimated) image size and ROI tile grid.
+  uint32_t work_width = 0;
+  uint32_t work_height = 0;
+  uint32_t tiles_x = 0;
+  uint32_t tiles_y = 0;
+  uint32_t tile_size = 0;
+
+  // tiles_x * tiles_y; non-zero = tile kept by the Stage 0 ROI filter.
+  std::vector<uint8_t> tile_mask;
+  // work_width * work_height; 0 = black, 255 = white, 127 = skipped / low contrast.
+  std::vector<uint8_t> threshold;
+  // work_width * work_height; connected-component root pixel index, or
+  // 0xFFFFFFFF where the pixel was not labelled.
+  std::vector<uint32_t> labels;
+  // Boundary edge points (x, y) in working-image pixels.
+  std::vector<std::array<float, 2>> edge_points;
+  // Candidate quads [x0, y0, ... x3, y3] in full-resolution pixels.
+  std::vector<std::array<float, 8>> candidate_quads;
+};
+
 // Output of a single detection call.
 struct DetectionResult {
   std::vector<TagDetection> detections;
   FrameStats stats{};
+  // Set only when DetectorConfig::capture_debug_buffers is enabled.
+  std::shared_ptr<const DebugCapture> debug;
 };
 
 // Apple Silicon Metal device capability summary.

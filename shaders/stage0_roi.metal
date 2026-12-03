@@ -201,13 +201,14 @@ kernel void roi_pyr2x_downsample(
   }
 
   device const uchar4* img4 = reinterpret_cast<device const uchar4*>(work_gray);
+  const uint32_t s4 = params.work_stride >> 2u;
   const uint32_t hw = params.work_width >> 1u;
   const uint32_t y = gid.y * 4u;
 
-  uchar4 r0 = img4[(y + 0u) * w4 + gid.x];
-  uchar4 r1 = img4[(y + 1u) * w4 + gid.x];
-  uchar4 r2 = img4[(y + 2u) * w4 + gid.x];
-  uchar4 r3 = img4[(y + 3u) * w4 + gid.x];
+  uchar4 r0 = img4[(y + 0u) * s4 + gid.x];
+  uchar4 r1 = img4[(y + 1u) * s4 + gid.x];
+  uchar4 r2 = img4[(y + 2u) * s4 + gid.x];
+  uchar4 r3 = img4[(y + 3u) * s4 + gid.x];
 
   uint8_t p00 = uint8_t((uint32_t(r0.x) + uint32_t(r0.y) + uint32_t(r1.x) + uint32_t(r1.y) + 2u) >> 2u);
   uint8_t p01 = uint8_t((uint32_t(r0.z) + uint32_t(r0.w) + uint32_t(r1.z) + uint32_t(r1.w) + 2u) >> 2u);
@@ -365,7 +366,7 @@ kernel void roi_score_tiles(
   for (uint idx = t_idx; idx < 324u; idx += 64u) {
     uint py = idx / 18u;
     uint px = idx % 18u;
-    patch[py][px] = s0_load_clamped(work_gray, base_x + int(px), base_y + int(py), W, H, params.work_width);
+    patch[py][px] = s0_load_clamped(work_gray, base_x + int(px), base_y + int(py), W, H, params.work_stride);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 

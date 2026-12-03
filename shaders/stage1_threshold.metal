@@ -45,7 +45,7 @@ kernel void adaptive_threshold_active_tiles(
         uint32_t sx = idx - sy * 24u;
         int gx = clamp(ox + int(sx) - 4, 0, W - 1);
         int gy = clamp(oy + int(sy) - 4, 0, H - 1);
-        s_gray[sy][sx] = work_gray[uint32_t(gy) * params.work_width + uint32_t(gx)];
+        s_gray[sy][sx] = work_gray[uint32_t(gy) * params.work_stride + uint32_t(gx)];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -24,6 +24,7 @@ struct KernelNames {
   static constexpr const char* kRoiWriteIndirectArgs = "roi_write_indirect_args";
 
   static constexpr const char* kAdaptiveThreshold = "adaptive_threshold_active_tiles";
+  static constexpr const char* kThresholdAndCclTileLocalUf = "threshold_and_ccl_tile_local_uf";
 
   static constexpr const char* kCclTileLocalUf = "ccl_tile_local_uf";
   static constexpr const char* kCclSeamStitch = "ccl_seam_stitch";
@@ -35,6 +36,7 @@ struct KernelNames {
   static constexpr const char* kRadixSortHistogram = "radix_sort_histogram";
   static constexpr const char* kRadixSortScanBuckets = "radix_sort_scan_buckets";
   static constexpr const char* kRadixSortScanTotals = "radix_sort_scan_totals";
+  static constexpr const char* kRadixSortScanBucketsAndTotals = "radix_sort_scan_buckets_and_totals";
   static constexpr const char* kRadixSortScatter = "radix_sort_scatter";
   static constexpr const char* kClusterCountBlockRuns = "cluster_count_block_runs";
   static constexpr const char* kClusterScanBlockRuns = "cluster_scan_block_runs";
@@ -69,6 +71,7 @@ class MetalContext {
   id<MTLComputePipelineState> pso(const char* name) const noexcept;
   id<MTLComputePipelineState> require_pso(const char* name) const;
   bool all_pipeline_kernels_ready() const noexcept { return missing_kernels_.empty(); }
+  bool has_safe_math_library() const noexcept { return library_safe_ != nil; }
   const std::vector<std::string>& missing_kernels() const noexcept { return missing_kernels_; }
 
  private:
@@ -76,7 +79,8 @@ class MetalContext {
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
-  id<MTLLibrary> library_ = nil;
+  id<MTLLibrary> library_fast_ = nil;
+  id<MTLLibrary> library_safe_ = nil;
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos_;
   std::vector<std::string> missing_kernels_;
 };

@@ -12,7 +12,7 @@ namespace gpu_apriltags::detail {
 
 namespace {
 
-constexpr const char* kAllKernelNames[] = {
+constexpr const char* kFastKernelNames[] = {
     KernelNames::kDecimateAndBlur,
     KernelNames::kRoiRasterMask,
     KernelNames::kRoiPyr2xDownsample,
@@ -23,6 +23,7 @@ constexpr const char* kAllKernelNames[] = {
     KernelNames::kRoiDilateAndCompact,
     KernelNames::kRoiWriteIndirectArgs,
     KernelNames::kAdaptiveThreshold,
+    KernelNames::kThresholdAndCclTileLocalUf,
     KernelNames::kCclTileLocalUf,
     KernelNames::kCclSeamStitch,
     KernelNames::kCclFlattenAndCount,
@@ -32,6 +33,7 @@ constexpr const char* kAllKernelNames[] = {
     KernelNames::kRadixSortHistogram,
     KernelNames::kRadixSortScanBuckets,
     KernelNames::kRadixSortScanTotals,
+    KernelNames::kRadixSortScanBucketsAndTotals,
     KernelNames::kRadixSortScatter,
     KernelNames::kClusterCountBlockRuns,
     KernelNames::kClusterScanBlockRuns,
@@ -40,22 +42,42 @@ constexpr const char* kAllKernelNames[] = {
     KernelNames::kWriteClustersIndirectArgs,
     KernelNames::kFitQuadsPerCluster,
     KernelNames::kWriteQuadsIndirectArgs,
+};
+
+// Stage 5–7 precision-sensitive kernels compiled in a separate MTLMathModeSafe library.
+constexpr const char* kSafeKernelNames[] = {
     KernelNames::kRefineQuadEdges,
     KernelNames::kDecodeCandidateQuads,
     KernelNames::kWriteNmsIndirectArgs,
     KernelNames::kNmsDeduplicateDetections,
 };
 
-constexpr const char* kDiskShaderOrder[] = {
+constexpr const char* kFastDiskShaderOrder[] = {
     "common_utils.metal",
     "stage0_roi.metal",
     "stage1_threshold.metal",
     "stage2_ccl.metal",
     "stage3_edges_sort.metal",
     "stage4_quad_fit.metal",
+};
+
+constexpr const char* kSafeDiskShaderOrder[] = {
+    "common_utils.metal",
     "stage5_refine_edges.metal",
     "stage6_decode_nms.metal",
 };
+
+bool is_safe_chunk_name(const char* name) {
+  std::string s(name);
+  return s.find("stage5_refine_edges.metal") != std::string::npos ||
+         s.find("stage6_decode_nms.metal") != std::string::npos;
+}
+
+bool is_shared_chunk_name(const char* name) {
+  std::string s(name);
+  return s.find("gpu_types.h") != std::string::npos ||
+         s.find("common_utils.metal") != std::string::npos;
+}
 
 uint64_t fnv1a_64(const std::string& data) {
   uint64_t h = 0xCBF29CE484222325ULL;
@@ -138,58 +160,97 @@ MetalContext::MetalContext(const std::string& shader_dir) {
 }
 
 void MetalContext::load_library_and_psos(const std::string& shader_dir) {
-  std::string combined_source;
+  std::string fast_source;
+  std::string safe_source;
   uint64_t source_hash = 0;
 
   if (!shader_dir.empty()) {
-    // Hot-reload mode: prepend embedded gpu_types.h (or gpu_types.h relative to shader_dir)
-    // and load all present shaders/*.metal files from disk.
+    // Hot-reload mode: prepend gpu_types.h to both fast (Stages 0–4) and safe (Stages 5–7) libraries.
     namespace fs = std::filesystem;
     fs::path dir(shader_dir);
     fs::path gpu_types_disk = dir.parent_path() / "include" / "gpu_apriltags" / "gpu_types.h";
+    std::string gpu_types_src;
     if (fs::is_regular_file(gpu_types_disk)) {
-      combined_source += strip_pragma_once(read_file_text(gpu_types_disk));
+      gpu_types_src = strip_pragma_once(read_file_text(gpu_types_disk));
     } else if (kEmbeddedMslChunkCount > 0) {
-      combined_source += kEmbeddedMslChunks[0].source;
+      gpu_types_src = kEmbeddedMslChunks[0].source;
     }
+    fast_source += gpu_types_src;
+    safe_source += gpu_types_src;
 
-    for (const char* fname : kDiskShaderOrder) {
+    for (const char* fname : kFastDiskShaderOrder) {
       fs::path p = dir / fname;
       if (fs::is_regular_file(p)) {
-        combined_source += "\n#line 1 \"";
-        combined_source += fname;
-        combined_source += "\"\n";
-        combined_source += strip_pragma_once(read_file_text(p));
-        combined_source += "\n";
+        fast_source += "\n#line 1 \"";
+        fast_source += fname;
+        fast_source += "\"\n";
+        fast_source += strip_pragma_once(read_file_text(p));
+        fast_source += "\n";
       }
     }
-    source_hash = fnv1a_64(combined_source);
+    for (const char* fname : kSafeDiskShaderOrder) {
+      fs::path p = dir / fname;
+      if (fs::is_regular_file(p)) {
+        safe_source += "\n#line 1 \"";
+        safe_source += fname;
+        safe_source += "\"\n";
+        safe_source += strip_pragma_once(read_file_text(p));
+        safe_source += "\n";
+      }
+    }
+    source_hash = fnv1a_64(fast_source) ^ (fnv1a_64(safe_source) * 0x9e3779b97f4a7c15ULL);
   } else {
-    size_t total_len = 0;
     for (size_t i = 0; i < kEmbeddedMslChunkCount; ++i) {
-      total_len += std::strlen(kEmbeddedMslChunks[i].source);
+      const char* name = kEmbeddedMslChunks[i].name;
+      const char* src = kEmbeddedMslChunks[i].source;
+      if (is_shared_chunk_name(name)) {
+        fast_source += src;
+        safe_source += src;
+      } else if (is_safe_chunk_name(name)) {
+        safe_source += src;
+      } else {
+        fast_source += src;
+      }
     }
-    combined_source.reserve(total_len + 64);
-    for (size_t i = 0; i < kEmbeddedMslChunkCount; ++i) {
-      combined_source += kEmbeddedMslChunks[i].source;
-    }
-    source_hash = kEmbeddedMslHash;
+    // Mix safe/fast split tag into cache hash so PSO archive never reuses old fast-math Stage 5/6 binaries.
+    source_hash = kEmbeddedMslHash ^ 0x5AFE000500060007ULL;
   }
 
-  // Ensure MSL library has at least one dummy kernel if no .metal files exist yet.
-  combined_source +=
-      "\nkernel void gpu_apriltags_noop_sentinel(uint tid [[thread_position_in_grid]]) { (void)tid; }\n";
+  // Ensure both MSL libraries have at least one valid kernel entry point.
+  fast_source +=
+      "\nkernel void gpu_apriltags_noop_fast(uint tid [[thread_position_in_grid]]) { (void)tid; }\n";
+  safe_source +=
+      "\nkernel void gpu_apriltags_noop_safe(uint tid [[thread_position_in_grid]]) { (void)tid; }\n";
 
-  MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-  opts.mathMode = MTLMathModeFast;
-  opts.languageVersion = MTLLanguageVersion3_2;
+  // 1. Compile Stages 0–4 with MTLMathModeFast.
+  {
+    MTLCompileOptions* opts_fast = [[MTLCompileOptions alloc] init];
+    opts_fast.mathMode = MTLMathModeFast;
+    opts_fast.languageVersion = MTLLanguageVersion3_2;
 
-  NSError* err = nil;
-  NSString* ns_src = [NSString stringWithUTF8String:combined_source.c_str()];
-  library_ = [device_ newLibraryWithSource:ns_src options:opts error:&err];
-  if (!library_) {
-    std::string msg = err ? std::string(err.localizedDescription.UTF8String) : "unknown error";
-    throw std::runtime_error("Metal MSL 3.2 compilation failed:\n" + msg);
+    NSError* err = nil;
+    NSString* ns_src = [NSString stringWithUTF8String:fast_source.c_str()];
+    library_fast_ = [device_ newLibraryWithSource:ns_src options:opts_fast error:&err];
+    if (!library_fast_) {
+      std::string msg = err ? std::string(err.localizedDescription.UTF8String) : "unknown error";
+      throw std::runtime_error("Metal MSL 3.2 (Fast) compilation failed:\n" + msg);
+    }
+  }
+
+  // 2. Compile Stages 5–7 with MTLMathModeSafe so isfinite() guards, Huber IRLS,
+  //    undistortion, homography, and covariance math preserve strict IEEE behavior.
+  {
+    MTLCompileOptions* opts_safe = [[MTLCompileOptions alloc] init];
+    opts_safe.mathMode = MTLMathModeSafe;
+    opts_safe.languageVersion = MTLLanguageVersion3_2;
+
+    NSError* err = nil;
+    NSString* ns_src = [NSString stringWithUTF8String:safe_source.c_str()];
+    library_safe_ = [device_ newLibraryWithSource:ns_src options:opts_safe error:&err];
+    if (!library_safe_) {
+      std::string msg = err ? std::string(err.localizedDescription.UTF8String) : "unknown error";
+      throw std::runtime_error("Metal MSL 3.2 (Safe) compilation failed:\n" + msg);
+    }
   }
 
   // Optional MTLBinaryArchive cache keyed by content hash (gracefully skipped if unavailable).
@@ -211,7 +272,6 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
     NSError* arch_err = nil;
     archive = [device_ newBinaryArchiveWithDescriptor:arch_desc error:&arch_err];
     if (!archive && arch_desc.url != nil) {
-      // Corrupted or stale cache file — recreate empty archive.
       arch_desc.url = nil;
       archive = [device_ newBinaryArchiveWithDescriptor:arch_desc error:&arch_err];
       archive_dirty = true;
@@ -220,12 +280,12 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
     }
   }
 
-  for (const char* name : kAllKernelNames) {
+  auto build_pso = [&](id<MTLLibrary> lib, const char* name) {
     NSString* fn_name = [NSString stringWithUTF8String:name];
-    id<MTLFunction> fn = [library_ newFunctionWithName:fn_name];
+    id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
     if (!fn) {
       missing_kernels_.emplace_back(name);
-      continue;
+      return;
     }
 
     MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
@@ -250,6 +310,13 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
     }
 
     psos_.emplace(name, pso);
+  };
+
+  for (const char* name : kFastKernelNames) {
+    build_pso(library_fast_, name);
+  }
+  for (const char* name : kSafeKernelNames) {
+    build_pso(library_safe_, name);
   }
 
   if (archive && archive_dirty && archive_url && !psos_.empty()) {

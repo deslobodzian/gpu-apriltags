@@ -47,6 +47,12 @@ using namespace metal;
 #define GPU_APRILTAG_FLAG_REVERSED_BORDER (1u << 0)
 #define GPU_APRILTAG_FLAG_REFINED         (1u << 1)
 #define GPU_APRILTAG_FLAG_VALID           (1u << 2)
+#define GPU_APRILTAG_FLAG_HAS_CORNER_COV  (1u << 3)
+
+// Lens distortion models matching gpu_apriltags::DistortionModel
+#define GPU_APRILTAG_DISTORTION_NONE           0u
+#define GPU_APRILTAG_DISTORTION_BROWN_CONRADY  1u
+#define GPU_APRILTAG_DISTORTION_KANNALA_BRANDT 2u
 
 // ---------------------------------------------------------------------------
 // Metal indirect compute dispatch arguments (matches MTLDispatchThreadgroupsIndirectArguments)
@@ -106,8 +112,29 @@ struct GPU_APRILTAG_ALIGN(16) GpuFrameParams {
 
   uint32_t max_detections;
   uint32_t num_roi_hints;
-  uint32_t _pad0;
-  uint32_t _pad1;
+  uint32_t work_stride;           // row stride of work_gray (equals full_stride when uncopied)
+  uint32_t allow_contiguous_3bit; // 0 or 1
+
+  // Optional camera intrinsics & lens distortion for Stage 5/6
+  uint32_t distortion_model;      // GPU_APRILTAG_DISTORTION_*
+  float    cam_fx;
+  float    cam_fy;
+  float    cam_cx;
+
+  float    cam_cy;
+  float    cam_k1;
+  float    cam_k2;
+  float    cam_p1;
+
+  float    cam_p2;
+  float    cam_k3;
+  float    cam_k4;
+  float    cam_k5;
+
+  float    cam_k6;
+  uint32_t _cam_pad0;
+  uint32_t _cam_pad1;
+  uint32_t _cam_pad2;
 };
 
 // ---------------------------------------------------------------------------
@@ -162,12 +189,12 @@ struct GPU_APRILTAG_ALIGN(16) GpuClusterSpan {
 // Stage 4 & 5: Candidate Quadrilateral (corners in full-res pixel coords, CCW)
 // ---------------------------------------------------------------------------
 struct GPU_APRILTAG_ALIGN(16) GpuCandidateQuad {
-  float    corners[8];  // [x0, y0, x1, y1, x2, y2, x3, y3]
+  float    corners[8];     // [x0, y0, x1, y1, x2, y2, x3, y3]
   float    area;
   float    line_mse;
   uint32_t cluster_idx;
-  uint32_t flags;       // GPU_APRILTAG_FLAG_*
-  float    _pad[4];
+  uint32_t flags;          // GPU_APRILTAG_FLAG_*
+  float    corner_cov[12]; // 4 corners x [sxx, sxy, syy] in pixel^2
 };
 
 // ---------------------------------------------------------------------------
@@ -205,7 +232,9 @@ struct GPU_APRILTAG_ALIGN(16) GpuTagDetection {
   float    homography[9];    // row-major 3x3 H: [-1, 1]^2 -> image pixels
 
   uint32_t valid;            // 1 = survived NMS, 0 = suppressed
-  uint32_t _pad[2];
+  uint32_t cov_valid;        // 1 = corner_cov populated, 0 = unavailable
+  uint32_t _pad0;
+  float    corner_cov[12];   // 4 corners x [sxx, sxy, syy] in pixel^2 (CCW order)
 };
 
 // ---------------------------------------------------------------------------
@@ -232,27 +261,37 @@ struct GPU_APRILTAG_ALIGN(16) GpuPipelineCounters {
 struct GPU_APRILTAG_ALIGN(16) GpuIndirectArgTable {
   GpuDispatchIndirectArgs active_tiles_tg;    // {active_tile_count, 1, 1}
   uint32_t _pad0;
-  GpuDispatchIndirectArgs edge_sort_tg;       // {ceil(edge_count / 256), 1, 1}
+  GpuDispatchIndirectArgs edge_sort_tg;       // {num_blocks, 1, 1}
   uint32_t _pad1;
-  GpuDispatchIndirectArgs clusters_tg;        // {cluster_count, 1, 1}
+  GpuDispatchIndirectArgs edge_scan_b_tg;     // {num_blocks > 0 ? 256 : 0, 1, 1}
   uint32_t _pad2;
-  GpuDispatchIndirectArgs quads_tg;           // {candidate_quad_count, 1, 1}
+  GpuDispatchIndirectArgs edge_scan_t_tg;     // {num_blocks > 0 ? 1 : 0, 1, 1}
   uint32_t _pad3;
-  GpuDispatchIndirectArgs nms_tg;             // {raw_detection_count > 0 ? 1 : 0, 1, 1}
+  GpuDispatchIndirectArgs edge_sort_hi_tg;    // {need_hi ? num_blocks : 0, 1, 1}
   uint32_t _pad4;
+  GpuDispatchIndirectArgs edge_scan_hi_b_tg;  // {need_hi ? 256 : 0, 1, 1}
+  uint32_t _pad5;
+  GpuDispatchIndirectArgs edge_scan_hi_t_tg;  // {need_hi ? 1 : 0, 1, 1}
+  uint32_t _pad6;
+  GpuDispatchIndirectArgs clusters_tg;        // {cluster_count, 1, 1}
+  uint32_t _pad7;
+  GpuDispatchIndirectArgs quads_tg;           // {candidate_quad_count, 1, 1}
+  uint32_t _pad8;
+  GpuDispatchIndirectArgs nms_tg;             // {raw_detection_count > 0 ? 1 : 0, 1, 1}
+  uint32_t _pad9;
 };
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(GpuDispatchIndirectArgs) == 12, "MTLDispatchThreadgroupsIndirectArguments ABI mismatch");
-static_assert(sizeof(GpuFrameParams) == 144, "GpuFrameParams size mismatch");
+static_assert(sizeof(GpuFrameParams) == 208, "GpuFrameParams size mismatch");
 static_assert(sizeof(GpuRoiTile) == 4, "GpuRoiTile size mismatch");
 static_assert(sizeof(GpuRoiHintRect) == 16, "GpuRoiHintRect size mismatch");
 static_assert(sizeof(GpuBlobExtent) == 16, "GpuBlobExtent size mismatch");
 static_assert(sizeof(GpuEdgePoint) == 8, "GpuEdgePoint size mismatch");
 static_assert(sizeof(GpuClusterSpan) == 16, "GpuClusterSpan size mismatch");
-static_assert(sizeof(GpuCandidateQuad) == 64, "GpuCandidateQuad size mismatch");
+static_assert(sizeof(GpuCandidateQuad) == 96, "GpuCandidateQuad size mismatch");
 static_assert(sizeof(GpuTagFamilyDesc) == 224, "GpuTagFamilyDesc size mismatch");
-static_assert(sizeof(GpuTagDetection) == 112, "GpuTagDetection size mismatch");
+static_assert(sizeof(GpuTagDetection) == 160, "GpuTagDetection size mismatch");
 static_assert(sizeof(GpuPipelineCounters) == 64, "GpuPipelineCounters size mismatch");
-static_assert(sizeof(GpuIndirectArgTable) == 80, "GpuIndirectArgTable size mismatch");
+static_assert(sizeof(GpuIndirectArgTable) == 160, "GpuIndirectArgTable size mismatch");
 #endif

@@ -77,6 +77,7 @@ kernel void extract_boundary_edges(
     device uint32_t*               sort_keys_a      [[buffer(6)]],
     device uint32_t*               sort_vals_a      [[buffer(7)]],
     device GpuPipelineCounters*    counters         [[buffer(8)]],
+    device const uint8_t*          tile_mask        [[buffer(9)]],
     uint2                          lid              [[thread_position_in_threadgroup]],
     uint2                          tgid2            [[threadgroup_position_in_grid]],
     uint                           sg_id            [[simdgroup_index_in_threadgroup]],
@@ -103,13 +104,35 @@ kernel void extract_boundary_edges(
     const uint32_t total_pix = params.work_width * params.work_height;
     const uint32_t tid = lid.y * 16u + lid.x;
 
-    // Cooperatively load 18x18 = 324 pixels into threadgroup SRAM.
+    // Preload the 6 neighbor tile activity flags for the 18x18 halo [ox-1..ox+16] x [oy..oy+17].
+    // Center tile (tile.tile_x, tile.tile_y) is guaranteed active.
+    const uint32_t tx_cnt = params.tiles_x;
+    const uint32_t ty_cnt = params.tiles_y;
+    const int base_tx = int(tile.tile_x);
+    const int base_ty = int(tile.tile_y);
+    threadgroup uint8_t s_nb_active[2][3];
+    if (tid < 6u) {
+        int dy = int(tid / 3u);
+        int dx = int(tid % 3u) - 1;
+        int ntx = base_tx + dx;
+        int nty = base_ty + dy;
+        s_nb_active[dy][dx + 1] =
+            (ntx >= 0 && ntx < int(tx_cnt) && nty >= 0 && nty < int(ty_cnt))
+                ? tile_mask[uint32_t(nty) * tx_cnt + uint32_t(ntx)]
+                : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Cooperatively load 18x18 = 324 pixels into threadgroup SRAM,
+    // gating neighbor tiles via s_nb_active so inactive tiles are treated as 127/invalid.
     for (uint32_t i = tid; i < 324u; i += 256u) {
         uint32_t hy = i / 18u;
         uint32_t hx = i - hy * 18u;
         int gx = ox + int(hx) - 1;
         int gy = oy + int(hy);
-        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+        uint32_t nb_dx = (hx == 0u) ? 0u : ((hx <= 16u) ? 1u : 2u);
+        uint32_t nb_dy = (hy < 16u) ? 0u : 1u;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H && s_nb_active[nb_dy][nb_dx] != 0u) {
             uint32_t gidx = uint32_t(gy) * params.work_width + uint32_t(gx);
             uint8_t th = thresh_img[gidx];
             uint16_t bid = 0u;
@@ -242,9 +265,32 @@ kernel void write_edge_sort_indirect_args(
     }
 
     uint32_t num_blocks = (edge_count + S3_BLOCK_ITEMS - 1u) / S3_BLOCK_ITEMS;
+    bool has_edges = (num_blocks > 0u);
+    bool need_hi   = has_edges && (counters->valid_blob_count > 255u);
+
     indirect_args->edge_sort_tg.threadgroups_x = num_blocks;
     indirect_args->edge_sort_tg.threadgroups_y = 1u;
     indirect_args->edge_sort_tg.threadgroups_z = 1u;
+
+    indirect_args->edge_scan_b_tg.threadgroups_x = has_edges ? 256u : 0u;
+    indirect_args->edge_scan_b_tg.threadgroups_y = 1u;
+    indirect_args->edge_scan_b_tg.threadgroups_z = 1u;
+
+    indirect_args->edge_scan_t_tg.threadgroups_x = has_edges ? 1u : 0u;
+    indirect_args->edge_scan_t_tg.threadgroups_y = 1u;
+    indirect_args->edge_scan_t_tg.threadgroups_z = 1u;
+
+    indirect_args->edge_sort_hi_tg.threadgroups_x = need_hi ? num_blocks : 0u;
+    indirect_args->edge_sort_hi_tg.threadgroups_y = 1u;
+    indirect_args->edge_sort_hi_tg.threadgroups_z = 1u;
+
+    indirect_args->edge_scan_hi_b_tg.threadgroups_x = need_hi ? 256u : 0u;
+    indirect_args->edge_scan_hi_b_tg.threadgroups_y = 1u;
+    indirect_args->edge_scan_hi_b_tg.threadgroups_z = 1u;
+
+    indirect_args->edge_scan_hi_t_tg.threadgroups_x = need_hi ? 1u : 0u;
+    indirect_args->edge_scan_hi_t_tg.threadgroups_y = 1u;
+    indirect_args->edge_scan_hi_t_tg.threadgroups_z = 1u;
 }
 
 // =============================================================================
@@ -294,12 +340,51 @@ kernel void radix_sort_histogram(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Thread `tid` reduces digit `tid` across all 8 SIMD groups.
+    // Thread `tid` reduces digit `tid` across all 8 SIMD groups (column-major for 256-TG coalesced scan).
     uint32_t sum = 0u;
     for (uint32_t s = 0u; s < 8u; ++s) {
         sum += uint32_t(s_sg_hist[s][tid]);
     }
     radix_hist[tid * num_blocks + block_id] = sum;
+}
+
+// =============================================================================
+// 3b-2 (Fused). radix_sort_scan_buckets_and_totals
+// Dispatch: Indirect (edge_scan_t_tg / edge_scan_hi_t_tg), TG = (256, 1, 1)
+// Coalesced per-digit exclusive prefix sum over radix_hist[b * 256 + digit]
+// followed immediately by exclusive scan over radix_bucket_totals[0..255].
+// Eliminates both the 256-TG scan_buckets over-dispatch and 4 scan_totals barriers.
+// =============================================================================
+kernel void radix_sort_scan_buckets_and_totals(
+    constant GpuFrameParams&           params              [[buffer(0)]],
+    device const GpuPipelineCounters*  counters            [[buffer(1)]],
+    device uint32_t*                   radix_hist          [[buffer(2)]],
+    device uint32_t*                   radix_bucket_totals [[buffer(3)]],
+    uint                               tid                 [[thread_position_in_threadgroup]],
+    uint                               sg_id               [[simdgroup_index_in_threadgroup]],
+    uint                               lane_id             [[thread_index_in_simdgroup]]) {
+
+    const uint32_t edge_count = counters->edge_point_count;
+    if (edge_count == 0u) {
+        radix_bucket_totals[tid] = 0u;
+        return;
+    }
+
+    const uint32_t num_blocks = (edge_count + S3_BLOCK_ITEMS - 1u) / S3_BLOCK_ITEMS;
+    uint32_t running = 0u;
+    for (uint32_t b = 0u; b < num_blocks; ++b) {
+        uint32_t idx = b * 256u + tid;
+        uint32_t c = radix_hist[idx];
+        radix_hist[idx] = running;
+        running += c;
+    }
+
+    threadgroup uint32_t s_sg_sums[8];
+    threadgroup uint32_t s_tg_total;
+    uint32_t total = 0u;
+    uint32_t excl = s3_tg_exclusive_scan_256(
+        running, sg_id, lane_id, s_sg_sums, s_tg_total, total);
+    radix_bucket_totals[tid] = excl;
 }
 
 // =============================================================================

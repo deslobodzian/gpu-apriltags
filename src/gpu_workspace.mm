@@ -35,25 +35,15 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
   const uint32_t tiles_y = (work_h + ts - 1u) / ts;
   const uint32_t total_tiles = std::max(1u, tiles_x * tiles_y);
 
-  const size_t req_full_px = static_cast<size_t>(full_w) * static_cast<size_t>(full_h);
-  const size_t cap_full_px = static_cast<size_t>(cap_full_w) * static_cast<size_t>(cap_full_h);
   const size_t req_work_px = static_cast<size_t>(work_w) * static_cast<size_t>(work_h);
   const size_t cap_work_px = static_cast<size_t>(cap_work_w) * static_cast<size_t>(cap_work_h);
 
-  const bool need_full = (req_full_px > cap_full_px) || !input_staging;
   const bool need_work = (req_work_px > cap_work_px) || !thresh_img;
   const bool need_tiles = (total_tiles > cap_tiles) || !tile_mask;
-  const bool need_fixed = !counters || !detections || !indirect_args || !blob_extents;
+  const bool need_fixed = !counters || !detections || !indirect_args || !cluster_spans;
 
   constexpr MTLResourceOptions kPriv = MTLResourceStorageModePrivate;
   constexpr MTLResourceOptions kShared = MTLResourceStorageModeShared;
-
-  if (need_full) {
-    cap_full_w = std::max(cap_full_w, full_w);
-    cap_full_h = std::max(cap_full_h, full_h);
-    const size_t full_bytes = static_cast<size_t>(cap_full_w) * static_cast<size_t>(cap_full_h);
-    input_staging = alloc_buffer(device, full_bytes, kShared, "input_staging");
-  }
 
   if (need_tiles) {
     cap_tiles = std::max(cap_tiles, total_tiles);
@@ -78,8 +68,11 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
     uf_size = alloc_buffer(device, work_px * sizeof(uint32_t), kPriv, "uf_size");
     root_to_blob = alloc_buffer(device, work_px * sizeof(uint16_t), kPriv, "root_to_blob");
 
+    // Up to ~0.85 boundary edges/pixel can occur on dense high-frequency clutter
+    // with ROI disabled; sizing at 90% of work_px prevents edge overflow while
+    // keeping lazy-allocated workspaces compact at 640p/720p/1080p.
     const uint32_t desired_edges =
-        static_cast<uint32_t>(std::clamp<size_t>(work_px, 65536u, 8388608u));
+        static_cast<uint32_t>(std::clamp<size_t>((work_px * 9u) / 10u, 65536u, 7602176u));
     max_edge_points = std::max(max_edge_points, desired_edges);
     max_sort_blocks = (max_edge_points + 1023u) / 1024u;
 
@@ -98,11 +91,12 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
     detections = alloc_buffer(device, max_detections * sizeof(GpuTagDetection), kShared, "detections");
     counters = alloc_buffer(device, sizeof(GpuPipelineCounters), kShared, "counters");
 
-    blob_extents = alloc_buffer(device, max_blobs * sizeof(GpuBlobExtent), kPriv, "blob_extents");
     cluster_spans = alloc_buffer(device, max_clusters * sizeof(GpuClusterSpan), kPriv, "cluster_spans");
     candidate_quads = alloc_buffer(device, max_quads * sizeof(GpuCandidateQuad), kPriv, "candidate_quads");
     indirect_args = alloc_buffer(device, sizeof(GpuIndirectArgTable), kPriv, "indirect_args");
   }
+  (void)full_w;
+  (void)full_h;
 }
 
 id<MTLBuffer> GpuFrameSlot::prepare_input_buffer(id<MTLDevice> device,
@@ -131,6 +125,16 @@ id<MTLBuffer> GpuFrameSlot::prepare_input_buffer(id<MTLDevice> device,
       out_upload_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       return nocopy;
     }
+  }
+
+  // Lazily allocate or grow staging buffer only when host memcpy is actually required.
+  const size_t req_packed_bytes = static_cast<size_t>(view.width) * static_cast<size_t>(view.height);
+  const size_t cap_full_bytes = static_cast<size_t>(cap_full_w) * static_cast<size_t>(cap_full_h);
+  if (!input_staging || req_packed_bytes > cap_full_bytes) {
+    cap_full_w = std::max(cap_full_w, view.width);
+    cap_full_h = std::max(cap_full_h, view.height);
+    const size_t alloc_bytes = static_cast<size_t>(cap_full_w) * static_cast<size_t>(cap_full_h);
+    input_staging = alloc_buffer(device, alloc_bytes, MTLResourceStorageModeShared, "input_staging");
   }
 
   // Stage into tightly-packed shared memory buffer (zero PCIe copy — unified RAM memcpy).

@@ -89,8 +89,196 @@ static inline void s2_global_union(device atomic_uint* parent, uint32_t a, uint3
     }
 }
 
+// Masked threshold load: returns 127 (uncertain/inactive) if out-of-bounds or if the
+// pixel belongs to a tile that was inactive in Stage 0 (eliminates full-frame blit clear).
+static inline uint8_t s2_load_thresh_masked(
+    device const uint8_t* thresh_img,
+    device const uint8_t* tile_mask,
+    int gx,
+    int gy,
+    int W,
+    int H,
+    uint32_t tiles_x) {
+    if (gx < 0 || gy < 0 || gx >= W || gy >= H) {
+        return 127u;
+    }
+    const uint32_t tx = uint32_t(gx) >> 4u;
+    const uint32_t ty = uint32_t(gy) >> 4u;
+    if (tile_mask[ty * tiles_x + tx] == 0u) {
+        return 127u;
+    }
+    return thresh_img[uint32_t(gy) * uint32_t(W) + uint32_t(gx)];
+}
+
 // =============================================================================
-// 2a. ccl_tile_local_uf
+// 1+2a (Fused). threshold_and_ccl_tile_local_uf
+// Dispatch: Indirect (indirect_args, offset 0 = active_tiles_tg), TG = (16, 16, 1)
+//
+// Fuses Stage 1 adaptive thresholding and Stage 2a tile-local SRAM Union-Find
+// in a single kernel so thresh_img never round-trips through global DRAM before UF.
+// Threadgroup SRAM:
+//   s_gray[24][24] =  576 B
+//   s_bmin[6][6]   =   36 B
+//   s_bmax[6][6]   =   36 B
+//   s_val[16][16]  =  256 B
+//   s_parent[256]  = 1024 B (atomic_uint)
+//   Total          = 1928 B
+// =============================================================================
+kernel void threshold_and_ccl_tile_local_uf(
+    constant GpuFrameParams&  params           [[buffer(0)]],
+    device const uint8_t*     work_gray        [[buffer(1)]],
+    device const GpuRoiTile*  active_tile_list [[buffer(2)]],
+    device uint8_t*           thresh_img       [[buffer(3)]],
+    device uint32_t*          uf_parent        [[buffer(4)]],
+    device uint32_t*          uf_size          [[buffer(5)]],
+    device uint16_t*          root_to_blob     [[buffer(6)]],
+    uint2                     lid              [[thread_position_in_threadgroup]],
+    uint2                     tgid             [[threadgroup_position_in_grid]],
+    uint                      lane_id          [[thread_index_in_simdgroup]]) {
+
+    if (params.work_width == 0u || params.work_height == 0u) {
+        return;
+    }
+
+    threadgroup uint8_t     s_gray[24][24];
+    threadgroup uint8_t     s_bmin[6][6];
+    threadgroup uint8_t     s_bmax[6][6];
+    threadgroup uint8_t     s_val[16][16];
+    threadgroup atomic_uint s_parent[256];
+
+    const GpuRoiTile tile = active_tile_list[tgid.x];
+    const int ox = int(tile.tile_x) * int(GPU_APRILTAG_ROI_TILE_SIZE);
+    const int oy = int(tile.tile_y) * int(GPU_APRILTAG_ROI_TILE_SIZE);
+    const int W  = int(params.work_width);
+    const int H  = int(params.work_height);
+    const uint32_t lidx = lid.y * 16u + lid.x;
+
+    // 1. Cooperatively load 24x24 pixel halo [ox-4..ox+19] x [oy-4..oy+19] using work_stride.
+    for (uint32_t idx = lidx; idx < 576u; idx += 256u) {
+        uint32_t sy = idx / 24u;
+        uint32_t sx = idx - sy * 24u;
+        int hx = clamp(ox + int(sx) - 4, 0, W - 1);
+        int hy = clamp(oy + int(sy) - 4, 0, H - 1);
+        s_gray[sy][sx] = work_gray[uint32_t(hy) * params.work_stride + uint32_t(hx)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. First 36 threads compute min/max for each of the 6x6 4x4 sub-blocks.
+    if (lidx < 36u) {
+        uint32_t by = lidx / 6u;
+        uint32_t bx = lidx - by * 6u;
+        uint32_t y0 = by * 4u;
+        uint32_t x0 = bx * 4u;
+
+        uint8_t bmin = 255u;
+        uint8_t bmax = 0u;
+        #pragma unroll
+        for (uint32_t dy = 0u; dy < 4u; ++dy) {
+            #pragma unroll
+            for (uint32_t dx = 0u; dx < 4u; ++dx) {
+                uint8_t gv = s_gray[y0 + dy][x0 + dx];
+                bmin = min(bmin, gv);
+                bmax = max(bmax, gv);
+            }
+        }
+        s_bmin[by][bx] = bmin;
+        s_bmax[by][bx] = bmax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Classify each in-bounds pixel into {0, 127, 255}, keep in SRAM, and emit once to thresh_img.
+    const int gx = ox + int(lid.x);
+    const int gy = oy + int(lid.y);
+    const bool in_bounds = (gx < W && gy < H);
+    const uint32_t gidx = in_bounds ? (uint32_t(gy) * params.work_width + uint32_t(gx)) : 0u;
+
+    uint8_t v = 127u;
+    if (in_bounds) {
+        const uint32_t bx = (lid.x >> 2u) + 1u;
+        const uint32_t by = (lid.y >> 2u) + 1u;
+
+        uint32_t lo = 255u;
+        uint32_t hi = 0u;
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                lo = min(lo, uint32_t(s_bmin[uint32_t(int(by) + dy)][uint32_t(int(bx) + dx)]));
+                hi = max(hi, uint32_t(s_bmax[uint32_t(int(by) + dy)][uint32_t(int(bx) + dx)]));
+            }
+        }
+
+        const uint32_t diff = hi - lo;
+        if (diff >= params.min_white_black_diff) {
+            const uint32_t thresh = lo + (diff >> 1u);
+            const uint32_t gv = uint32_t(s_gray[lid.y + 4u][lid.x + 4u]);
+            v = (gv > thresh) ? 255u : 0u;
+        }
+        thresh_img[gidx] = v;
+    }
+    s_val[lid.y][lid.x] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Zero-atomic horizontal run-length union within each 16-pixel row via SIMD ballot + clz.
+    const uint32_t lx = lid.x;
+    const uint32_t ly = lid.y;
+    const uint8_t v_l = (lx > 0u) ? s_val[ly][lx - 1u] : 127u;
+    const bool run_start = (lx == 0u) || (v != v_l);
+    const uint32_t starts_mask = s2_simd_ballot_u32(run_start);
+    const uint32_t mask_le = starts_mask & (0xFFFFFFFFu >> (31u - lane_id));
+    const uint32_t run_head_lx = (31u - clz(mask_le)) & 15u;
+    const uint32_t init_parent = (v == 127u) ? 0xFFFFu : (ly * 16u + run_head_lx);
+    atomic_store_explicit(&s_parent[lidx], init_parent, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 5. Connect vertical and (for white=255) diagonal edges inside this 16x16 tile in SRAM.
+    if (v != 127u && ly < 15u) {
+        const uint8_t v_r = (lx < 15u) ? s_val[ly][lx + 1u] : 127u;
+        const uint8_t v_d = s_val[ly + 1u][lx];
+
+        if (v_d == v) {
+            const uint8_t v_dl = (lx > 0u) ? s_val[ly + 1u][lx - 1u] : 127u;
+            if (!(v_l == v && v_dl == v)) {
+                s2_tg_union(s_parent, lidx, lidx + 16u);
+            }
+        }
+
+        if (v == 255u) {
+            if (lx < 15u && s_val[ly + 1u][lx + 1u] == 255u && v_r != 255u && v_d != 255u) {
+                s2_tg_union(s_parent, lidx, lidx + 17u);
+            }
+            if (lx > 0u && s_val[ly + 1u][lx - 1u] == 255u && v_l != 255u && v_d != 255u) {
+                s2_tg_union(s_parent, lidx, lidx + 15u);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 6. Emit flattened tile-local global root into uf_parent and zero uf_size / root_to_blob.
+    if (in_bounds) {
+        if (v == 127u) {
+            uf_parent[gidx] = GPU_APRILTAG_INVALID_PIXEL;
+        } else {
+            uint32_t r_loc = lidx;
+            while (true) {
+                uint32_t p = atomic_load_explicit(&s_parent[r_loc], memory_order_relaxed);
+                if (p == r_loc) {
+                    break;
+                }
+                r_loc = p;
+            }
+            const uint32_t r_ly = r_loc >> 4u;
+            const uint32_t r_lx = r_loc & 15u;
+            const uint32_t r_glob = uint32_t(oy + int(r_ly)) * params.work_width + uint32_t(ox + int(r_lx));
+            uf_parent[gidx] = r_glob;
+        }
+        uf_size[gidx] = 0u;
+        root_to_blob[gidx] = 0u;
+    }
+}
+
+// =============================================================================
+// 2a. ccl_tile_local_uf (retained standalone entry point)
 // Dispatch: Indirect (indirect_args, offset 0 = active_tiles_tg), TG = (16, 16, 1)
 //
 // Threadgroup SRAM:
@@ -209,6 +397,7 @@ kernel void ccl_seam_stitch(
     device const uint8_t*     thresh_img       [[buffer(1)]],
     device const GpuRoiTile*  active_tile_list [[buffer(2)]],
     device atomic_uint*       uf_parent        [[buffer(3)]],
+    device const uint8_t*     tile_mask        [[buffer(4)]],
     uint                      tid              [[thread_position_in_threadgroup]],
     uint                      tgid             [[threadgroup_position_in_grid]]) {
 
@@ -222,6 +411,7 @@ kernel void ccl_seam_stitch(
     const int W  = int(params.work_width);
     const int H  = int(params.work_height);
     const uint32_t W_u = params.work_width;
+    const uint32_t tx_cnt = params.tiles_x;
 
     const uint32_t lane16 = tid & 15u;
 
@@ -233,9 +423,9 @@ kernel void ccl_seam_stitch(
             const uint32_t gidx = uint32_t(gy) * W_u + uint32_t(gx);
             const uint8_t v = thresh_img[gidx];
             if (v != 127u) {
-                const uint32_t uidx = gidx - W_u;
-                if (thresh_img[uidx] == v) {
-                    // Skip if previous pixel along top seam already bridged this run.
+                const uint8_t v_u = s2_load_thresh_masked(thresh_img, tile_mask, gx, gy - 1, W, H, tx_cnt);
+                if (v_u == v) {
+                    const uint32_t uidx = gidx - W_u;
                     bool skip = false;
                     if (lane16 > 0u) {
                         skip = (thresh_img[gidx - 1u] == v && thresh_img[uidx - 1u] == v);
@@ -254,9 +444,9 @@ kernel void ccl_seam_stitch(
             const uint32_t gidx = uint32_t(gy) * W_u + uint32_t(gx);
             const uint8_t v = thresh_img[gidx];
             if (v != 127u) {
-                const uint32_t lidx = gidx - 1u;
-                if (thresh_img[lidx] == v) {
-                    // Skip if previous pixel along left seam already bridged this run.
+                const uint8_t v_l = s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy, W, H, tx_cnt);
+                if (v_l == v) {
+                    const uint32_t lidx = gidx - 1u;
                     bool skip = false;
                     if (lane16 > 0u) {
                         skip = (thresh_img[gidx - W_u] == v && thresh_img[lidx - W_u] == v);
@@ -275,12 +465,16 @@ kernel void ccl_seam_stitch(
             const uint32_t gidx = uint32_t(gy) * W_u + uint32_t(gx);
             if (thresh_img[gidx] == 255u) {
                 const uint32_t uidx = gidx - W_u;
-                const uint8_t v_u = thresh_img[uidx];
+                const uint8_t v_u = s2_load_thresh_masked(thresh_img, tile_mask, gx, gy - 1, W, H, tx_cnt);
                 if (v_u != 255u) {
-                    if (gx > 0 && thresh_img[uidx - 1u] == 255u && thresh_img[gidx - 1u] != 255u) {
+                    if (gx > 0 &&
+                        s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy - 1, W, H, tx_cnt) == 255u &&
+                        s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy, W, H, tx_cnt) != 255u) {
                         s2_global_union(uf_parent, gidx, uidx - 1u);
                     }
-                    if (gx + 1 < W && thresh_img[uidx + 1u] == 255u && thresh_img[gidx + 1u] != 255u) {
+                    if (gx + 1 < W &&
+                        s2_load_thresh_masked(thresh_img, tile_mask, gx + 1, gy - 1, W, H, tx_cnt) == 255u &&
+                        s2_load_thresh_masked(thresh_img, tile_mask, gx + 1, gy, W, H, tx_cnt) != 255u) {
                         s2_global_union(uf_parent, gidx, uidx + 1u);
                     }
                 }
@@ -294,14 +488,16 @@ kernel void ccl_seam_stitch(
             const uint32_t gidx = uint32_t(gy) * W_u + uint32_t(gx);
             if (thresh_img[gidx] == 255u) {
                 const uint32_t lidx = gidx - 1u;
-                const uint8_t v_l = thresh_img[lidx];
+                const uint8_t v_l = s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy, W, H, tx_cnt);
                 if (v_l != 255u) {
-                    // Up-left: lane16 == 0 is already covered by top seam lane16 == 0.
-                    if (lane16 > 0u && thresh_img[lidx - W_u] == 255u && thresh_img[gidx - W_u] != 255u) {
+                    if (lane16 > 0u &&
+                        s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy - 1, W, H, tx_cnt) == 255u &&
+                        thresh_img[gidx - W_u] != 255u) {
                         s2_global_union(uf_parent, gidx, lidx - W_u);
                     }
-                    // Down-left: covers diagonals from left seam into tile (tx-1, ty) and (tx-1, ty+1).
-                    if (gy + 1 < H && thresh_img[lidx + W_u] == 255u && thresh_img[gidx + W_u] != 255u) {
+                    if (gy + 1 < H &&
+                        s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy + 1, W, H, tx_cnt) == 255u &&
+                        s2_load_thresh_masked(thresh_img, tile_mask, gx, gy + 1, W, H, tx_cnt) != 255u) {
                         s2_global_union(uf_parent, gidx, lidx + W_u);
                     }
                 }
@@ -395,8 +591,7 @@ kernel void ccl_compact_blobs(
     device const uint32_t*       uf_parent        [[buffer(2)]],
     device const uint32_t*       uf_size          [[buffer(3)]],
     device uint16_t*             root_to_blob     [[buffer(4)]],
-    device GpuBlobExtent*        blob_extents     [[buffer(5)]],
-    device GpuPipelineCounters*  counters         [[buffer(6)]],
+    device GpuPipelineCounters*  counters         [[buffer(5)]],
     uint2                        lid              [[thread_position_in_threadgroup]],
     uint2                        tgid             [[threadgroup_position_in_grid]],
     uint                         sg_id            [[simdgroup_index_in_threadgroup]],
@@ -476,15 +671,6 @@ kernel void ccl_compact_blobs(
         const uint32_t max_b = min(params.max_blobs, 65535u);
         if (zero_idx < max_b) {
             root_to_blob[gidx] = uint16_t(zero_idx + 1u);
-
-            GpuBlobExtent ext;
-            ext.root_pixel  = gidx;
-            ext.pixel_count = sz;
-            ext.min_x       = uint16_t(gx);
-            ext.min_y       = uint16_t(gy);
-            ext.max_x       = uint16_t(gx);
-            ext.max_y       = uint16_t(gy);
-            blob_extents[zero_idx] = ext;
         }
     }
 }

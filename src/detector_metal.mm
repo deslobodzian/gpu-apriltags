@@ -250,7 +250,12 @@ struct GpuAprilTagDetector::Impl {
     uint32_t slot_idx = 0;
     uint32_t tiles_x = 0;
     uint32_t tiles_y = 0;
+    uint32_t work_w = 0;
+    uint32_t work_h = 0;
     double upload_ms = 0.0;
+    // Per-stage GPU times of the stages already completed (enable_profiling only).
+    bool profiled = false;
+    StageTimings stage_timings{};
     std::chrono::steady_clock::time_point submit_wall_time;
     id<MTLCommandBuffer> cmd_buf = nil;
     // Keep input buffer alive until GPU finishes (for zero-copy SharedImageBuffer / NoCopy)
@@ -278,6 +283,9 @@ struct GpuAprilTagDetector::Impl {
 
     uint32_t effective_roi_mode = 0;
     const uint32_t num_hints = build_roi_hints(slot, full_w, full_h, tiles_x, tiles_y, external_rois, effective_roi_mode);
+
+    const bool need_work_copy = (config.quad_decimate > 1.0f) || (config.quad_sigma != 0.0f);
+    const uint32_t work_stride = need_work_copy ? work_w : full_stride;
 
     const uint64_t fid = next_frame_id++;
     GpuFrameParams params{};
@@ -315,6 +323,21 @@ struct GpuAprilTagDetector::Impl {
     params.max_quads = slot.max_quads;
     params.max_detections = slot.max_detections;
     params.num_roi_hints = num_hints;
+    params.work_stride = work_stride;
+    params.allow_contiguous_3bit = config.allow_contiguous_3bit ? 1u : 0u;
+    params.distortion_model = static_cast<uint32_t>(config.camera.model);
+    params.cam_fx = config.camera.fx;
+    params.cam_fy = config.camera.fy;
+    params.cam_cx = config.camera.cx;
+    params.cam_cy = config.camera.cy;
+    params.cam_k1 = config.camera.k1;
+    params.cam_k2 = config.camera.k2;
+    params.cam_p1 = config.camera.p1;
+    params.cam_p2 = config.camera.p2;
+    params.cam_k3 = config.camera.k3;
+    params.cam_k4 = config.camera.k4;
+    params.cam_k5 = config.camera.k5;
+    params.cam_k6 = config.camera.k6;
 
     const auto wall_start = std::chrono::steady_clock::now();
 
@@ -322,16 +345,20 @@ struct GpuAprilTagDetector::Impl {
     cb.label = @"gpu_apriltags_frame";
 
     // -----------------------------------------------------------------------
-    // Pre-Stage Blit Clear (zeros counters & indirect args, fills thresh/uf)
+    // Pre-Stage Blit Clear (zeros counters & indirect args ONLY on fast path;
+    // tile_mask gating eliminates full-frame thresh_img/uf_parent clears unless
+    // capture_debug_buffers needs clean inactive-tile visualization readback).
     // -----------------------------------------------------------------------
-    const size_t work_px = static_cast<size_t>(work_w) * static_cast<size_t>(work_h);
     {
       id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
       blit.label = @"pre_stage_clear";
       [blit fillBuffer:slot.counters range:NSMakeRange(0, sizeof(GpuPipelineCounters)) value:0];
       [blit fillBuffer:slot.indirect_args range:NSMakeRange(0, sizeof(GpuIndirectArgTable)) value:0];
-      [blit fillBuffer:slot.thresh_img range:NSMakeRange(0, work_px) value:127];
-      [blit fillBuffer:slot.uf_parent range:NSMakeRange(0, work_px * sizeof(uint32_t)) value:0xFF];
+      if (config.capture_debug_buffers) {
+        const size_t work_px = static_cast<size_t>(work_w) * static_cast<size_t>(work_h);
+        [blit fillBuffer:slot.thresh_img range:NSMakeRange(0, work_px) value:127];
+        [blit fillBuffer:slot.uf_parent range:NSMakeRange(0, work_px * sizeof(uint32_t)) value:0xFF];
+      }
       [blit endEncoding];
     }
 
@@ -343,8 +370,30 @@ struct GpuAprilTagDetector::Impl {
 
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
-    // Stage 0a: Optional decimate / blur (or unsharp mask if quad_sigma < 0) / stride repack
-    const bool need_work_copy = (config.quad_decimate > 1.0f) || (config.quad_sigma != 0.0f) || (full_stride != full_w);
+    // Profiling mode: close the command buffer at each stage boundary, wait for
+    // it, and record its GPU execution time. Normal mode keeps one command buffer.
+    const bool profiling = config.enable_profiling;
+    StageTimings stage_timings{};
+    auto end_stage = [&](double StageTimings::* field) {
+      if (!profiling) return;
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status == MTLCommandBufferStatusError) {
+        std::string msg = cb.error ? std::string(cb.error.localizedDescription.UTF8String)
+                                   : "unknown Metal execution error";
+        throw std::runtime_error("Metal command buffer failed: " + msg);
+      }
+      if (cb.GPUEndTime > cb.GPUStartTime) {
+        stage_timings.*field += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+      }
+      cb = [ctx.queue() commandBuffer];
+      cb.label = @"gpu_apriltags_frame_stage";
+      enc = [cb computeCommandEncoder];
+    };
+
+    // Stage 0a: Optional decimate / blur (or unsharp mask if quad_sigma < 0).
+    // Padded full_stride is read directly by Stage 0/1/5/6 with zero repack copy.
     id<MTLBuffer> work_gray_buf = full_gray_buf;
     if (need_work_copy) {
       [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kDecimateAndBlur)];
@@ -358,8 +407,8 @@ struct GpuAprilTagDetector::Impl {
 
     // Stage 0b: Feasible-region tile scorer (Normalized Multi-Scale Macro Structure Tensor)
     if (effective_roi_mode == GPU_APRILTAG_ROI_MODE_AUTO_TILE) {
-      const bool use_pyr2x =
-          (config.quad_decimate <= 1.0f) && (work_w >= 1280u) && ((work_w % 4u) == 0u) && ((work_h % 4u) == 0u);
+      const bool use_pyr2x = (config.quad_decimate <= 1.0f) && (work_w >= 1280u) &&
+                             ((work_w % 4u) == 0u) && ((work_h % 4u) == 0u) && ((work_stride % 4u) == 0u);
       if (use_pyr2x) {
         [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiPyr2xDownsample)];
         [enc setBytes:&params length:sizeof(params) atIndex:0];
@@ -427,43 +476,41 @@ struct GpuAprilTagDetector::Impl {
     [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     barrier();
+    end_stage(&StageTimings::roi_prefilter_ms);
 
     constexpr NSUInteger kOffActiveTiles = offsetof(GpuIndirectArgTable, active_tiles_tg);
     constexpr NSUInteger kOffEdgeSort = offsetof(GpuIndirectArgTable, edge_sort_tg);
+    constexpr NSUInteger kOffEdgeScanB = offsetof(GpuIndirectArgTable, edge_scan_b_tg);
+    constexpr NSUInteger kOffEdgeScanT = offsetof(GpuIndirectArgTable, edge_scan_t_tg);
+    constexpr NSUInteger kOffEdgeSortHi = offsetof(GpuIndirectArgTable, edge_sort_hi_tg);
+    constexpr NSUInteger kOffEdgeScanHiB = offsetof(GpuIndirectArgTable, edge_scan_hi_b_tg);
+    constexpr NSUInteger kOffEdgeScanHiT = offsetof(GpuIndirectArgTable, edge_scan_hi_t_tg);
     constexpr NSUInteger kOffClusters = offsetof(GpuIndirectArgTable, clusters_tg);
     constexpr NSUInteger kOffQuads = offsetof(GpuIndirectArgTable, quads_tg);
     constexpr NSUInteger kOffNms = offsetof(GpuIndirectArgTable, nms_tg);
 
-    // Stage 1: Fused 16x16 adaptive threshold (indirect active_tiles_tg)
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kAdaptiveThreshold)];
+    // Stage 1 + 2a (Fused): 16x16 adaptive threshold + tile-local SRAM Union-Find
+    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kThresholdAndCclTileLocalUf)];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:work_gray_buf offset:0 atIndex:1];
     [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
     [enc setBuffer:slot.thresh_img offset:0 atIndex:3];
+    [enc setBuffer:slot.uf_parent offset:0 atIndex:4];
+    [enc setBuffer:slot.uf_size offset:0 atIndex:5];
+    [enc setBuffer:slot.root_to_blob offset:0 atIndex:6];
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     barrier();
+    end_stage(&StageTimings::threshold_ms);
 
-    // Stage 2a: Tile-local SRAM Union-Find
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kCclTileLocalUf)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.thresh_img offset:0 atIndex:1];
-    [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
-    [enc setBuffer:slot.uf_parent offset:0 atIndex:3];
-    [enc setBuffer:slot.uf_size offset:0 atIndex:4];
-    [enc setBuffer:slot.root_to_blob offset:0 atIndex:5];
-    [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                           indirectBufferOffset:kOffActiveTiles
-                          threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    barrier();
-
-    // Stage 2b: Tile-seam atomic_min stitch
+    // Stage 2b: Tile-seam atomic_min stitch (tile_mask gated)
     [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kCclSeamStitch)];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:slot.thresh_img offset:0 atIndex:1];
     [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
     [enc setBuffer:slot.uf_parent offset:0 atIndex:3];
+    [enc setBuffer:slot.tile_mask offset:0 atIndex:4];
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -487,14 +534,14 @@ struct GpuAprilTagDetector::Impl {
     [enc setBuffer:slot.uf_parent offset:0 atIndex:2];
     [enc setBuffer:slot.uf_size offset:0 atIndex:3];
     [enc setBuffer:slot.root_to_blob offset:0 atIndex:4];
-    [enc setBuffer:slot.blob_extents offset:0 atIndex:5];
-    [enc setBuffer:slot.counters offset:0 atIndex:6];
+    [enc setBuffer:slot.counters offset:0 atIndex:5];
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     barrier();
+    end_stage(&StageTimings::ccl_ms);
 
-    // Stage 3a: Boundary edge extraction
+    // Stage 3a: Boundary edge extraction (tile_mask gated)
     [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kExtractBoundaryEdges)];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:slot.thresh_img offset:0 atIndex:1];
@@ -505,12 +552,13 @@ struct GpuAprilTagDetector::Impl {
     [enc setBuffer:slot.sort_keys_a offset:0 atIndex:6];
     [enc setBuffer:slot.sort_vals_a offset:0 atIndex:7];
     [enc setBuffer:slot.counters offset:0 atIndex:8];
+    [enc setBuffer:slot.tile_mask offset:0 atIndex:9];
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     barrier();
 
-    // Stage 3b-0: Write edge_sort_tg indirect args (offset 16)
+    // Stage 3b-0: Write adaptive edge_sort indirect args
     [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kWriteEdgeSortIndirectArgs)];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:slot.counters offset:0 atIndex:1];
@@ -518,15 +566,22 @@ struct GpuAprilTagDetector::Impl {
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     barrier();
 
-    // Stage 3b: 4-pass 8-bit GPU Radix Sort (32-bit cluster_key)
+    // Stage 3b: Adaptive 8-bit GPU Radix Sort (shifts 0, 16, 8, 24).
+    // Passes 0 & 1 sort the low bytes of bmax & bmin (ping-pong a->b->a).
+    // Passes 2 & 3 sort the high bytes of bmax & bmin and launch 0 TGs whenever valid_blob_count <= 255!
     id<MTLComputePipelineState> pso_hist = ctx.require_pso(detail::KernelNames::kRadixSortHistogram);
     id<MTLComputePipelineState> pso_scan_b = ctx.require_pso(detail::KernelNames::kRadixSortScanBuckets);
     id<MTLComputePipelineState> pso_scan_t = ctx.require_pso(detail::KernelNames::kRadixSortScanTotals);
     id<MTLComputePipelineState> pso_scat = ctx.require_pso(detail::KernelNames::kRadixSortScatter);
 
-    for (uint32_t pass = 0; pass < 4u; ++pass) {
-      const uint32_t shift = pass * 8u;
+    constexpr uint32_t kPassShifts[4] = {0u, 16u, 8u, 24u};
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+      const uint32_t shift = kPassShifts[pass];
       const bool even = (pass % 2u) == 0u;
+      const bool is_hi_pass = (pass >= 2u);
+      const NSUInteger off_blocks = is_hi_pass ? kOffEdgeSortHi : kOffEdgeSort;
+      const NSUInteger off_scan_b = is_hi_pass ? kOffEdgeScanHiB : kOffEdgeScanB;
+      const NSUInteger off_scan_t = is_hi_pass ? kOffEdgeScanHiT : kOffEdgeScanT;
       id<MTLBuffer> keys_in = even ? slot.sort_keys_a : slot.sort_keys_b;
       id<MTLBuffer> vals_in = even ? slot.sort_vals_a : slot.sort_vals_b;
       id<MTLBuffer> keys_out = even ? slot.sort_keys_b : slot.sort_keys_a;
@@ -539,7 +594,7 @@ struct GpuAprilTagDetector::Impl {
       [enc setBuffer:keys_in offset:0 atIndex:3];
       [enc setBuffer:slot.radix_hist offset:0 atIndex:4];
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffEdgeSort
+                             indirectBufferOffset:off_blocks
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       barrier();
 
@@ -548,14 +603,18 @@ struct GpuAprilTagDetector::Impl {
       [enc setBuffer:slot.counters offset:0 atIndex:1];
       [enc setBuffer:slot.radix_hist offset:0 atIndex:2];
       [enc setBuffer:slot.radix_bucket_totals offset:0 atIndex:3];
-      [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
+                             indirectBufferOffset:off_scan_b
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       barrier();
 
       [enc setComputePipelineState:pso_scan_t];
       [enc setBytes:&params length:sizeof(params) atIndex:0];
       [enc setBuffer:slot.counters offset:0 atIndex:1];
       [enc setBuffer:slot.radix_bucket_totals offset:0 atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
+                             indirectBufferOffset:off_scan_t
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       barrier();
 
       [enc setComputePipelineState:pso_scat];
@@ -569,7 +628,7 @@ struct GpuAprilTagDetector::Impl {
       [enc setBuffer:keys_out offset:0 atIndex:7];
       [enc setBuffer:vals_out offset:0 atIndex:8];
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffEdgeSort
+                             indirectBufferOffset:off_blocks
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       barrier();
     }
@@ -589,7 +648,9 @@ struct GpuAprilTagDetector::Impl {
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:slot.counters offset:0 atIndex:1];
     [enc setBuffer:slot.radix_hist offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
+                           indirectBufferOffset:kOffEdgeScanT
+                          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     barrier();
 
     [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kClusterWriteRunBounds)];
@@ -621,6 +682,7 @@ struct GpuAprilTagDetector::Impl {
     [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     barrier();
+    end_stage(&StageTimings::edge_extract_and_sort_ms);
 
     // Stage 4a: Line fitting & quad extraction (1 TG per valid cluster)
     [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kFitQuadsPerCluster)];
@@ -642,6 +704,7 @@ struct GpuAprilTagDetector::Impl {
     [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     barrier();
+    end_stage(&StageTimings::quad_fit_ms);
 
     // Stage 5: Optional full-res subpixel gradient edge refinement
     if (params.refine_edges != 0u) {
@@ -654,6 +717,7 @@ struct GpuAprilTagDetector::Impl {
                              indirectBufferOffset:kOffQuads
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       barrier();
+      end_stage(&StageTimings::refine_edges_ms);
     }
 
     // Stage 6a: Homography, gray-model bit sampling & parallel Hamming decode
@@ -695,11 +759,86 @@ struct GpuAprilTagDetector::Impl {
     sub.slot_idx = slot_idx;
     sub.tiles_x = tiles_x;
     sub.tiles_y = tiles_y;
+    sub.work_w = work_w;
+    sub.work_h = work_h;
+    sub.profiled = profiling;
+    sub.stage_timings = stage_timings;
     sub.upload_ms = upload_ms;
     sub.submit_wall_time = wall_start;
     sub.cmd_buf = cb;
     sub.retained_input = full_gray_buf;
     return sub;
+  }
+
+  // Blit the private intermediate buffers of a finished frame into shared memory
+  // and copy them out (capture_debug_buffers only; not on the fast path).
+  std::shared_ptr<const DebugCapture> capture_debug(const detail::GpuFrameSlot& slot,
+                                                    const Submission& sub,
+                                                    const GpuPipelineCounters& c) {
+    auto cap = std::make_shared<DebugCapture>();
+    cap->work_width = sub.work_w;
+    cap->work_height = sub.work_h;
+    cap->tiles_x = sub.tiles_x;
+    cap->tiles_y = sub.tiles_y;
+    cap->tile_size = config.roi.tile_size;
+
+    const size_t work_px = static_cast<size_t>(sub.work_w) * sub.work_h;
+    const size_t n_tiles = static_cast<size_t>(sub.tiles_x) * sub.tiles_y;
+    const size_t n_edges = std::min(c.edge_point_count, slot.max_edge_points);
+    const size_t n_quads = std::min(c.candidate_quad_count, slot.max_quads);
+
+    struct Copy {
+      id<MTLBuffer> src;
+      size_t bytes;
+      id<MTLBuffer> dst;
+    };
+    std::vector<Copy> copies = {
+        {slot.tile_mask, n_tiles, nil},
+        {slot.thresh_img, work_px, nil},
+        {slot.uf_parent, work_px * sizeof(uint32_t), nil},
+        {slot.edge_points, n_edges * sizeof(GpuEdgePoint), nil},
+        {slot.candidate_quads, n_quads * sizeof(GpuCandidateQuad), nil},
+    };
+
+    id<MTLCommandBuffer> cb = [ctx.queue() commandBuffer];
+    cb.label = @"gpu_apriltags_debug_capture";
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    for (auto& cp : copies) {
+      if (cp.bytes == 0) continue;
+      cp.dst = [ctx.device() newBufferWithLength:cp.bytes options:MTLResourceStorageModeShared];
+      if (cp.dst == nil) throw std::runtime_error("debug capture: failed to allocate readback buffer");
+      [blit copyFromBuffer:cp.src sourceOffset:0 toBuffer:cp.dst destinationOffset:0 size:cp.bytes];
+    }
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+
+    auto bytes_of = [&](size_t i) -> const uint8_t* {
+      return copies[i].dst ? static_cast<const uint8_t*>(copies[i].dst.contents) : nullptr;
+    };
+    if (const uint8_t* p = bytes_of(0)) cap->tile_mask.assign(p, p + n_tiles);
+    if (const uint8_t* p = bytes_of(1)) cap->threshold.assign(p, p + work_px);
+    if (const uint8_t* p = bytes_of(2)) {
+      cap->labels.resize(work_px);
+      std::memcpy(cap->labels.data(), p, work_px * sizeof(uint32_t));
+    }
+    if (const uint8_t* p = bytes_of(3)) {
+      const auto* e = reinterpret_cast<const GpuEdgePoint*>(p);
+      cap->edge_points.reserve(n_edges);
+      for (size_t i = 0; i < n_edges; ++i) {
+        cap->edge_points.push_back({0.5f * static_cast<float>(e[i].x2), 0.5f * static_cast<float>(e[i].y2)});
+      }
+    }
+    if (const uint8_t* p = bytes_of(4)) {
+      const auto* q = reinterpret_cast<const GpuCandidateQuad*>(p);
+      cap->candidate_quads.reserve(n_quads);
+      for (size_t i = 0; i < n_quads; ++i) {
+        std::array<float, 8> corners{};
+        std::memcpy(corners.data(), q[i].corners, sizeof(float) * 8);
+        cap->candidate_quads.push_back(corners);
+      }
+    }
+    return cap;
   }
 
   DetectionResult collect_submission(const Submission& sub) {
@@ -730,8 +869,28 @@ struct GpuAprilTagDetector::Impl {
     res.stats.timings.total_wall_ms =
         std::chrono::duration<double, std::milli>(wall_end - sub.submit_wall_time).count() + sub.upload_ms;
 
-    if (sub.cmd_buf.GPUEndTime > sub.cmd_buf.GPUStartTime) {
-      res.stats.timings.total_gpu_ms = (sub.cmd_buf.GPUEndTime - sub.cmd_buf.GPUStartTime) * 1000.0;
+    const double last_gpu_ms = (sub.cmd_buf.GPUEndTime > sub.cmd_buf.GPUStartTime)
+                                   ? (sub.cmd_buf.GPUEndTime - sub.cmd_buf.GPUStartTime) * 1000.0
+                                   : 0.0;
+    if (sub.profiled) {
+      // The last command buffer holds decode + NMS; earlier stages were timed at submit.
+      auto& t = res.stats.timings;
+      const StageTimings& st = sub.stage_timings;
+      t.roi_prefilter_ms = st.roi_prefilter_ms;
+      t.threshold_ms = st.threshold_ms;
+      t.ccl_ms = st.ccl_ms;
+      t.edge_extract_and_sort_ms = st.edge_extract_and_sort_ms;
+      t.quad_fit_ms = st.quad_fit_ms;
+      t.refine_edges_ms = st.refine_edges_ms;
+      t.decode_and_nms_ms = last_gpu_ms;
+      t.total_gpu_ms = t.roi_prefilter_ms + t.threshold_ms + t.ccl_ms + t.edge_extract_and_sort_ms +
+                       t.quad_fit_ms + t.refine_edges_ms + t.decode_and_nms_ms;
+    } else if (last_gpu_ms > 0.0) {
+      res.stats.timings.total_gpu_ms = last_gpu_ms;
+    }
+
+    if (config.capture_debug_buffers) {
+      res.debug = capture_debug(slot, sub, *c);
     }
 
     const uint32_t count = std::min(c->final_detection_count, slot.max_detections);
@@ -751,6 +910,12 @@ struct GpuAprilTagDetector::Impl {
       }
       for (int k = 0; k < 9; ++k) {
         d.homography[k] = gd.homography[k];
+      }
+      d.has_corner_cov = (gd.cov_valid != 0u);
+      if (d.has_corner_cov) {
+        for (int k = 0; k < 4; ++k) {
+          d.corner_cov[k] = {gd.corner_cov[3 * k + 0], gd.corner_cov[3 * k + 1], gd.corner_cov[3 * k + 2]};
+        }
       }
       res.detections.push_back(d);
     }
