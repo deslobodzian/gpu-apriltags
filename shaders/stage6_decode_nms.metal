@@ -1,0 +1,863 @@
+// Stage 6 & 7: Homography, Gray-Model Bit Decoding, Parallel Hamming Search & GPU NMS
+//
+// Concatenated after include/gpu_apriltags/gpu_types.h into a single MSL 3.2 library.
+// Do NOT #include "gpu_types.h" here. All file-local helpers use static inline s6_*.
+//
+// ABI contract (docs/kernel_abi.md):
+//   6a. decode_candidate_quads   — Indirect (quads_tg, offset 48), TG = (64, 1, 1)
+//   6b. write_nms_indirect_args  — Direct (1, 1, 1),               TG = (1, 1, 1)
+//   7.  nms_deduplicate_detections — Indirect (nms_tg, offset 64), TG = (64, 1, 1)
+
+constant uint S6_MAX_GRID_WIDTH = 12u;
+constant uint S6_MAX_GRID_CELLS = 144u; // 12 * 12
+constant uint S6_MAX_NMS_DETS   = 1024u;
+
+static inline float s6_cross2(float2 a, float2 b)
+{
+  return a.x * b.y - a.y * b.x;
+}
+
+// Bilinear sample from full-resolution grayscale image.
+// Pixel (ix, iy) has continuous center at (ix + 0.5, iy + 0.5).
+// Returns -1.0f if outside [0.5, width - 0.5] x [0.5, height - 0.5].
+static inline float s6_sample_bilinear(
+    device const uint8_t* img,
+    uint width,
+    uint height,
+    uint stride,
+    float px,
+    float py)
+{
+  float fx = px - 0.5f;
+  float fy = py - 0.5f;
+  if (fx < 0.0f || fy < 0.0f ||
+      fx > float(width - 1u) || fy > float(height - 1u)) {
+    return -1.0f;
+  }
+  int x0 = int(floor(fx));
+  int y0 = int(floor(fy));
+  int x1 = min(x0 + 1, int(width) - 1);
+  int y1 = min(y0 + 1, int(height) - 1);
+  float a = fx - float(x0);
+  float b = fy - float(y0);
+  uint row0 = uint(y0) * stride;
+  uint row1 = uint(y1) * stride;
+  float v00 = float(img[row0 + uint(x0)]);
+  float v10 = float(img[row0 + uint(x1)]);
+  float v01 = float(img[row1 + uint(x0)]);
+  float v11 = float(img[row1 + uint(x1)]);
+  float top = v00 + a * (v10 - v00);
+  float bot = v01 + a * (v11 - v01);
+  return top + b * (bot - top);
+}
+
+// Project canonical tag coordinate (u, v) through row-major 3x3 homography H.
+static inline float2 s6_project(threadgroup const float* H, float u, float v)
+{
+  float x = H[0] * u + H[1] * v + H[2];
+  float y = H[3] * u + H[4] * v + H[5];
+  float z = H[6] * u + H[7] * v + H[8];
+  float inv_z = 1.0f / z;
+  return float2(x * inv_z, y * inv_z);
+}
+
+static inline float2 s6_project_priv(thread const float* H, float u, float v)
+{
+  float x = H[0] * u + H[1] * v + H[2];
+  float y = H[3] * u + H[4] * v + H[5];
+  float z = H[6] * u + H[7] * v + H[8];
+  float inv_z = 1.0f / z;
+  return float2(x * inv_z, y * inv_z);
+}
+
+// Closed-form projective homography mapping canonical [-1, 1]^2 corners:
+//   (-1, -1) -> p0,  (+1, -1) -> p1,  (+1, +1) -> p2,  (-1, +1) -> p3
+// Uses centroid centering + isotropic scaling to [-1, 1] before solving so
+// FP32 maintains full machine precision even on 4K coordinates.
+// Outputs row-major 3x3 H normalized with H[8] = 1.0f. Returns false if degenerate.
+static inline bool s6_compute_homography(
+    float2 p0, float2 p1, float2 p2, float2 p3,
+    threadgroup float* H_out)
+{
+  float2 c = 0.25f * (p0 + p1 + p2 + p3);
+  float2 d0 = p0 - c;
+  float2 d1 = p1 - c;
+  float2 d2 = p2 - c;
+  float2 d3 = p3 - c;
+
+  float scale = max(max(max(fabs(d0.x), fabs(d0.y)),
+                        max(fabs(d1.x), fabs(d1.y))),
+                    max(max(fabs(d2.x), fabs(d2.y)),
+                        max(fabs(d3.x), fabs(d3.y))));
+  if (scale < 1e-3f) {
+    return false;
+  }
+  float inv_s = 1.0f / scale;
+  float2 q0 = d0 * inv_s;
+  float2 q1 = d1 * inv_s;
+  float2 q2 = d2 * inv_s;
+  float2 q3 = d3 * inv_s;
+
+  // Solve unit square [0, 1]^2 -> (q0, q1, q2, q3):
+  //   g*(q1 - q2) + h*(q3 - q2) = q0 - q1 + q2 - q3
+  float dx1 = q1.x - q2.x;
+  float dy1 = q1.y - q2.y;
+  float dx2 = q3.x - q2.x;
+  float dy2 = q3.y - q2.y;
+  float sx  = q0.x - q1.x + q2.x - q3.x;
+  float sy  = q0.y - q1.y + q2.y - q3.y;
+
+  float det = dx1 * dy2 - dx2 * dy1;
+  if (fabs(det) < 1e-7f) {
+    return false;
+  }
+  float inv_det = 1.0f / det;
+  float g = (sx * dy2 - sy * dx2) * inv_det;
+  float h = (dx1 * sy - dy1 * sx) * inv_det;
+
+  // Reject non-convex or horizon-crossing quads (homogeneous weights must stay > 0).
+  if ((1.0f + g) <= 1e-4f || (1.0f + h) <= 1e-4f || (1.0f + g + h) <= 1e-4f) {
+    return false;
+  }
+
+  // Unit square [0, 1]^2 -> normalized quad q
+  float a = q1.x - q0.x + g * q1.x;
+  float b = q3.x - q0.x + h * q3.x;
+  float cx0 = q0.x;
+  float d = q1.y - q0.y + g * q1.y;
+  float e = q3.y - q0.y + h * q3.y;
+  float cy0 = q0.y;
+
+  // Compose on right with S: [-1, 1]^2 -> [0, 1]^2 (u01 = 0.5*u + 0.5, v01 = 0.5*v + 0.5)
+  float m00 = 0.5f * a;
+  float m01 = 0.5f * b;
+  float m02 = 0.5f * (a + b) + cx0;
+  float m10 = 0.5f * d;
+  float m11 = 0.5f * e;
+  float m12 = 0.5f * (d + e) + cy0;
+  float m20 = 0.5f * g;
+  float m21 = 0.5f * h;
+  float m22 = 0.5f * (g + h) + 1.0f;
+
+  if (fabs(m22) < 1e-6f) {
+    return false;
+  }
+
+  // Verify M is invertible (det(M) != 0).
+  float det_m = m00 * (m11 * m22 - m12 * m21)
+              - m01 * (m10 * m22 - m12 * m20)
+              + m02 * (m10 * m21 - m11 * m20);
+  if (fabs(det_m) < 1e-7f) {
+    return false;
+  }
+
+  // Compose on left with T^-1: p = scale * q + c, and normalize by m22.
+  float inv_m22 = 1.0f / m22;
+  H_out[0] = (scale * m00 + c.x * m20) * inv_m22;
+  H_out[1] = (scale * m01 + c.x * m21) * inv_m22;
+  H_out[2] = (scale * m02 + c.x * m22) * inv_m22;
+  H_out[3] = (scale * m10 + c.y * m20) * inv_m22;
+  H_out[4] = (scale * m11 + c.y * m21) * inv_m22;
+  H_out[5] = (scale * m12 + c.y * m22) * inv_m22;
+  H_out[6] = m20 * inv_m22;
+  H_out[7] = m21 * inv_m22;
+  H_out[8] = 1.0f;
+
+  for (uint i = 0u; i < 8u; ++i) {
+    if (!isfinite(H_out[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Solve 3x3 symmetric positive-definite system A*C = B for linear graymodel
+// I(u, v) = C[0]*u + C[1]*v + C[2], with safe constant-plane fallback if ill-conditioned.
+static inline bool s6_solve_graymodel(
+    float a00, float a01, float a02,
+    float a11, float a12, float a22,
+    float b0,  float b1,  float b2,
+    bool allow_plane,
+    threadgroup float* C_out)
+{
+  if (a22 < 1.0f) {
+    return false;
+  }
+  if (allow_plane && a00 > 1e-5f) {
+    float L00 = sqrt(a00);
+    float L10 = a01 / L00;
+    float L20 = a02 / L00;
+    float d1 = a11 - L10 * L10;
+    if (d1 > 1e-5f) {
+      float L11 = sqrt(d1);
+      float L21 = (a12 - L10 * L20) / L11;
+      float d2 = a22 - L20 * L20 - L21 * L21;
+      if (d2 > 1e-5f) {
+        float L22 = sqrt(d2);
+        // Forward substitution: L * y = B
+        float y0 = b0 / L00;
+        float y1 = (b1 - L10 * y0) / L11;
+        float y2 = (b2 - L20 * y0 - L21 * y1) / L22;
+        // Back substitution: L^T * C = y
+        float c2 = y2 / L22;
+        float c1 = (y1 - L21 * c2) / L11;
+        float c0 = (y0 - L10 * c1 - L20 * c2) / L00;
+        if (isfinite(c0) && isfinite(c1) && isfinite(c2)) {
+          C_out[0] = c0;
+          C_out[1] = c1;
+          C_out[2] = c2;
+          return true;
+        }
+      }
+    }
+  }
+  // Constant illumination fallback (matching apriltag.c width_at_border == 1 case).
+  C_out[0] = 0.0f;
+  C_out[1] = 0.0f;
+  C_out[2] = b2 / a22;
+  return isfinite(C_out[2]);
+}
+
+// Rotate packed codeword by 90 degrees using GpuTagFamilyDesc::rot90_perm[].
+// Bit i = 0 is MSB (bit pos nbits - 1), i = nbits - 1 is LSB (bit pos 0).
+// Contract (docs/kernel_abi.md §4.3): new_bit[i] = old_bit[rot90_perm[i]].
+static inline uint64_t s6_apply_rot90(
+    uint64_t code,
+    uint nbits,
+    device const uint8_t* perm)
+{
+  uint64_t out = 0ull;
+  for (uint i = 0u; i < nbits; ++i) {
+    uint src_idx = uint(perm[i]);
+    uint64_t bit = (code >> (nbits - 1u - src_idx)) & 1ull;
+    out |= (bit << (nbits - 1u - i));
+  }
+  return out;
+}
+
+// ===========================================================================
+// Stage 6a: Decode Candidate Quads (64 threads = 2 SIMD groups per quad)
+// ===========================================================================
+kernel void decode_candidate_quads(
+    constant GpuFrameParams&          params          [[buffer(0)]],
+    device const uint8_t*             full_gray       [[buffer(1)]],
+    device const GpuCandidateQuad*    candidate_quads [[buffer(2)]],
+    device const GpuTagFamilyDesc*    family_descs    [[buffer(3)]],
+    device const uint64_t*            family_codes    [[buffer(4)]],
+    device GpuTagDetection*           detections      [[buffer(5)]],
+    device GpuPipelineCounters*       counters        [[buffer(6)]],
+    uint                              tg_id           [[threadgroup_position_in_grid]],
+    uint                              lid             [[thread_index_in_threadgroup]],
+    uint                              simd_gid        [[simdgroup_index_in_threadgroup]],
+    uint                              simd_lane       [[thread_index_in_simdgroup]])
+{
+  uint quad_count = min(counters->candidate_quad_count, params.max_quads);
+  if (tg_id >= quad_count) {
+    return;
+  }
+
+  threadgroup float    s_H[9];
+  threadgroup uint     s_quad_ok;
+  threadgroup uint     s_quad_reversed;
+  threadgroup float    s_gm[2][18];      // 2 SIMD groups x (9 white + 9 black)
+  threadgroup float    s_white_C[3];
+  threadgroup float    s_black_C[3];
+  threadgroup uint     s_gm_ok[2];
+  threadgroup float    s_grid[S6_MAX_GRID_CELLS];
+  threadgroup uint     s_code_lo[2];
+  threadgroup uint     s_code_hi[2];
+  threadgroup float    s_scores[2][4];   // [simd_gid][ws, wc, bs, bc]
+  threadgroup uint64_t s_rcodes[4];
+  threadgroup float    s_margin;
+  threadgroup uint     s_fam_continue;
+  threadgroup uint     s_sg_best[2];
+
+  // Step 6a: Thread 0 loads quad corners, ensures positive y-down orientation
+  // (matching quad_update_homographies), and computes exact FP32 homography H.
+  if (lid == 0u) {
+    GpuCandidateQuad q = candidate_quads[tg_id];
+    float2 p0 = float2(q.corners[0], q.corners[1]);
+    float2 p1 = float2(q.corners[2], q.corners[3]);
+    float2 p2 = float2(q.corners[4], q.corners[5]);
+    float2 p3 = float2(q.corners[6], q.corners[7]);
+
+    float double_area = s6_cross2(p0, p1) + s6_cross2(p1, p2) +
+                        s6_cross2(p2, p3) + s6_cross2(p3, p0);
+    // Ensure orientation-preserving map from canonical [-1, 1]^2 (double_area > 0).
+    if (double_area < 0.0f) {
+      float2 t0 = p0; p0 = p3; p3 = t0;
+      float2 t1 = p1; p1 = p2; p2 = t1;
+    }
+
+    s_quad_reversed = (q.flags & GPU_APRILTAG_FLAG_REVERSED_BORDER) != 0u ? 1u : 0u;
+    s_quad_ok = (fabs(double_area) >= 1.0f && s6_compute_homography(p0, p1, p2, p3, s_H)) ? 1u : 0u;
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (s_quad_ok == 0u) {
+    return;
+  }
+
+  uint num_fams = min(params.num_families, GPU_APRILTAG_MAX_FAMILIES);
+  for (uint fidx = 0u; fidx < num_fams; ++fidx) {
+    uint fam_rev = family_descs[fidx].reversed_border != 0u ? 1u : 0u;
+    if (fam_rev != s_quad_reversed) {
+      continue;
+    }
+
+    uint wb     = family_descs[fidx].width_at_border;
+    uint tw     = family_descs[fidx].total_width;
+    uint nbits  = family_descs[fidx].nbits;
+    uint ncodes = family_descs[fidx].ncodes;
+    if (wb == 0u || nbits == 0u || nbits > GPU_APRILTAG_MAX_TAG_BITS || ncodes == 0u) {
+      continue;
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 6b: Border illumination model (white_model & black_model)
+    // Exact AprilTag 3 8-line border pattern, parallelized across 64 threads.
+    // -----------------------------------------------------------------------
+    float wa00 = 0.0f, wa01 = 0.0f, wa02 = 0.0f, wa11 = 0.0f, wa12 = 0.0f, wa22 = 0.0f;
+    float wb0  = 0.0f, wb1  = 0.0f, wb2  = 0.0f;
+    float ba00 = 0.0f, ba01 = 0.0f, ba02 = 0.0f, ba11 = 0.0f, ba12 = 0.0f, ba22 = 0.0f;
+    float bb0  = 0.0f, bb1  = 0.0f, bb2  = 0.0f;
+
+    float fwb = float(wb);
+    float inv_wb = 1.0f / fwb;
+    uint total_border_samples = 8u * wb;
+
+    for (uint s = lid; s < total_border_samples; s += 64u) {
+      uint pat = s / wb;
+      uint i   = s - pat * wb;
+      float fi = float(i);
+      float bx = 0.0f;
+      float by = 0.0f;
+      bool is_white = false;
+
+      switch (pat) {
+        case 0u: bx = -0.5f;       by = 0.5f + fi;  is_white = true;  break; // left white col
+        case 1u: bx =  0.5f;       by = 0.5f + fi;  is_white = false; break; // left black col
+        case 2u: bx = fwb + 0.5f;  by = 0.5f + fi;  is_white = true;  break; // right white col
+        case 3u: bx = fwb - 0.5f;  by = 0.5f + fi;  is_white = false; break; // right black col
+        case 4u: bx = 0.5f + fi;   by = -0.5f;      is_white = true;  break; // top white row
+        case 5u: bx = 0.5f + fi;   by =  0.5f;      is_white = false; break; // top black row
+        case 6u: bx = 0.5f + fi;   by = fwb + 0.5f; is_white = true;  break; // bottom white row
+        default: bx = 0.5f + fi;   by = fwb - 0.5f; is_white = false; break; // bottom black row
+      }
+
+      float tagx = (2.0f * bx - fwb) * inv_wb;
+      float tagy = (2.0f * by - fwb) * inv_wb;
+      float2 img_p = s6_project(s_H, tagx, tagy);
+
+      int ix = int(floor(img_p.x));
+      int iy = int(floor(img_p.y));
+      if (ix < 0 || iy < 0 || ix >= int(params.full_width) || iy >= int(params.full_height)) {
+        continue;
+      }
+      float v = float(full_gray[uint(iy) * params.full_stride + uint(ix)]);
+
+      if (is_white) {
+        wa00 += tagx * tagx;
+        wa01 += tagx * tagy;
+        wa02 += tagx;
+        wa11 += tagy * tagy;
+        wa12 += tagy;
+        wa22 += 1.0f;
+        wb0  += tagx * v;
+        wb1  += tagy * v;
+        wb2  += v;
+      } else {
+        ba00 += tagx * tagx;
+        ba01 += tagx * tagy;
+        ba02 += tagx;
+        ba11 += tagy * tagy;
+        ba12 += tagy;
+        ba22 += 1.0f;
+        bb0  += tagx * v;
+        bb1  += tagy * v;
+        bb2  += v;
+      }
+    }
+
+    // Reduce 18 normal-equation accumulators within each 32-thread SIMD group.
+    wa00 = simd_sum(wa00); wa01 = simd_sum(wa01); wa02 = simd_sum(wa02);
+    wa11 = simd_sum(wa11); wa12 = simd_sum(wa12); wa22 = simd_sum(wa22);
+    wb0  = simd_sum(wb0);  wb1  = simd_sum(wb1);  wb2  = simd_sum(wb2);
+
+    ba00 = simd_sum(ba00); ba01 = simd_sum(ba01); ba02 = simd_sum(ba02);
+    ba11 = simd_sum(ba11); ba12 = simd_sum(ba12); ba22 = simd_sum(ba22);
+    bb0  = simd_sum(bb0);  bb1  = simd_sum(bb1);  bb2  = simd_sum(bb2);
+
+    if (simd_lane == 0u) {
+      s_gm[simd_gid][0]  = wa00; s_gm[simd_gid][1]  = wa01; s_gm[simd_gid][2]  = wa02;
+      s_gm[simd_gid][3]  = wa11; s_gm[simd_gid][4]  = wa12; s_gm[simd_gid][5]  = wa22;
+      s_gm[simd_gid][6]  = wb0;  s_gm[simd_gid][7]  = wb1;  s_gm[simd_gid][8]  = wb2;
+      s_gm[simd_gid][9]  = ba00; s_gm[simd_gid][10] = ba01; s_gm[simd_gid][11] = ba02;
+      s_gm[simd_gid][12] = ba11; s_gm[simd_gid][13] = ba12; s_gm[simd_gid][14] = ba22;
+      s_gm[simd_gid][15] = bb0;  s_gm[simd_gid][16] = bb1;  s_gm[simd_gid][17] = bb2;
+    }
+
+    // Clear sharpening grid in parallel while waiting for graymodel barrier.
+    uint grid_cells = min(tw * tw, S6_MAX_GRID_CELLS);
+    for (uint cidx = lid; cidx < grid_cells; cidx += 64u) {
+      s_grid[cidx] = 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Thread 0 solves white_model, Thread 1 solves black_model in parallel.
+    if (lid == 0u) {
+      s_gm_ok[0] = s6_solve_graymodel(
+          s_gm[0][0] + s_gm[1][0], s_gm[0][1] + s_gm[1][1], s_gm[0][2] + s_gm[1][2],
+          s_gm[0][3] + s_gm[1][3], s_gm[0][4] + s_gm[1][4], s_gm[0][5] + s_gm[1][5],
+          s_gm[0][6] + s_gm[1][6], s_gm[0][7] + s_gm[1][7], s_gm[0][8] + s_gm[1][8],
+          true, s_white_C) ? 1u : 0u;
+    } else if (lid == 1u) {
+      s_gm_ok[1] = s6_solve_graymodel(
+          s_gm[0][9]  + s_gm[1][9],  s_gm[0][10] + s_gm[1][10], s_gm[0][11] + s_gm[1][11],
+          s_gm[0][12] + s_gm[1][12], s_gm[0][13] + s_gm[1][13], s_gm[0][14] + s_gm[1][14],
+          s_gm[0][15] + s_gm[1][15], s_gm[0][16] + s_gm[1][16], s_gm[0][17] + s_gm[1][17],
+          wb > 1u, s_black_C) ? 1u : 0u;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Check graymodel validity and border polarity at tag center (0, 0).
+    bool polarity_ok = (s_gm_ok[0] != 0u && s_gm_ok[1] != 0u) &&
+                       (((s_white_C[2] - s_black_C[2]) < 0.0f) == (fam_rev != 0u));
+    if (!polarity_ok) {
+      continue;
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 6c: Payload bit sampling, optional Laplacian sharpening & margin
+    // -----------------------------------------------------------------------
+    int min_coord = (int(wb) - int(tw)) / 2;
+    bool use_grid = (tw > 0u && tw <= S6_MAX_GRID_WIDTH);
+    int gx = -1;
+    int gy = -1;
+    float my_raw_val = 0.0f;
+
+    if (lid < nbits) {
+      int bitx = int(family_descs[fidx].bit_x[lid]);
+      int bity = int(family_descs[fidx].bit_y[lid]);
+      float tagx = (2.0f * (float(bitx) + 0.5f) - fwb) * inv_wb;
+      float tagy = (2.0f * (float(bity) + 0.5f) - fwb) * inv_wb;
+
+      float2 img_p = s6_project(s_H, tagx, tagy);
+      float v = s6_sample_bilinear(
+          full_gray, params.full_width, params.full_height, params.full_stride, img_p.x, img_p.y);
+
+      if (v >= 0.0f) {
+        float wv = s_white_C[0] * tagx + s_white_C[1] * tagy + s_white_C[2];
+        float bv = s_black_C[0] * tagx + s_black_C[1] * tagy + s_black_C[2];
+        float thresh = 0.5f * (wv + bv);
+        my_raw_val = v - thresh;
+      }
+
+      gx = bitx - min_coord;
+      gy = bity - min_coord;
+      if (use_grid && gx >= 0 && gy >= 0 && gx < int(tw) && gy < int(tw)) {
+        s_grid[uint(gy) * tw + uint(gx)] = my_raw_val;
+      }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint64_t my_bit = 0ull;
+    float ws = 0.0f, wc = 0.0f, bs = 0.0f, bc = 0.0f;
+
+    if (lid < nbits) {
+      float val = my_raw_val;
+      if (use_grid && params.decode_sharpening != 0.0f &&
+          gx >= 0 && gy >= 0 && gx < int(tw) && gy < int(tw)) {
+        float center = s_grid[uint(gy) * tw + uint(gx)];
+        float lap = 4.0f * center;
+        if (gx > 0)           lap -= s_grid[uint(gy) * tw + uint(gx - 1)];
+        if (gx + 1 < int(tw)) lap -= s_grid[uint(gy) * tw + uint(gx + 1)];
+        if (gy > 0)           lap -= s_grid[uint(gy - 1) * tw + uint(gx)];
+        if (gy + 1 < int(tw)) lap -= s_grid[uint(gy + 1) * tw + uint(gx)];
+        val = center + params.decode_sharpening * lap;
+      }
+
+      if (val > 0.0f) {
+        my_bit = 1ull << (nbits - 1u - lid);
+        ws = val;
+        wc = 1.0f;
+      } else {
+        bs = -val;
+        bc = 1.0f;
+      }
+    }
+
+    uint lo = simd_or(uint(my_bit & 0xFFFFFFFFull));
+    uint hi = simd_or(uint(my_bit >> 32));
+    ws = simd_sum(ws);
+    wc = simd_sum(wc);
+    bs = simd_sum(bs);
+    bc = simd_sum(bc);
+
+    if (simd_lane == 0u) {
+      s_code_lo[simd_gid] = lo;
+      s_code_hi[simd_gid] = hi;
+      s_scores[simd_gid][0] = ws;
+      s_scores[simd_gid][1] = wc;
+      s_scores[simd_gid][2] = bs;
+      s_scores[simd_gid][3] = bc;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid == 0u) {
+      float tot_ws = s_scores[0][0] + s_scores[1][0];
+      float tot_wc = s_scores[0][1] + s_scores[1][1] + 1.0f;
+      float tot_bs = s_scores[0][2] + s_scores[1][2];
+      float tot_bc = s_scores[0][3] + s_scores[1][3] + 1.0f;
+      float margin = min(tot_ws / tot_wc, tot_bs / tot_bc);
+      s_margin = margin;
+
+      float min_margin = max(0.0f, params.min_decision_margin);
+      if (margin >= min_margin) {
+        uint64_t r0 = (uint64_t(s_code_hi[0] | s_code_hi[1]) << 32) |
+                       uint64_t(s_code_lo[0] | s_code_lo[1]);
+        device const uint8_t* perm = family_descs[fidx].rot90_perm;
+        uint64_t r1 = s6_apply_rot90(r0, nbits, perm);
+        uint64_t r2 = s6_apply_rot90(r1, nbits, perm);
+        uint64_t r3 = s6_apply_rot90(r2, nbits, perm);
+        s_rcodes[0] = r0;
+        s_rcodes[1] = r1;
+        s_rcodes[2] = r2;
+        s_rcodes[3] = r3;
+        s_fam_continue = 1u;
+      } else {
+        s_fam_continue = 0u;
+      }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (s_fam_continue == 0u) {
+      continue;
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 6d: 64-thread parallel Hamming search across all 4 rotations
+    // -----------------------------------------------------------------------
+    uint fam_min_h = family_descs[fidx].min_hamming;
+    uint max_corr  = (fam_min_h > 0u) ? ((fam_min_h - 1u) / 2u) : params.max_hamming;
+    uint max_h     = min(params.max_hamming, max_corr);
+
+    uint64_t rc0 = s_rcodes[0];
+    uint64_t rc1 = s_rcodes[1];
+    uint64_t rc2 = s_rcodes[2];
+    uint64_t rc3 = s_rcodes[3];
+    uint code_base = family_descs[fidx].code_offset;
+
+    // Pack (hamming << 24) | (id << 2) | rot into uint32 for single-instruction simd_min.
+    uint best_key = 0xFFFFFFFFu;
+    for (uint idx = lid; idx < ncodes; idx += 64u) {
+      uint64_t ref = family_codes[code_base + idx];
+      uint h0 = uint(popcount(rc0 ^ ref));
+      uint h1 = uint(popcount(rc1 ^ ref));
+      uint h2 = uint(popcount(rc2 ^ ref));
+      uint h3 = uint(popcount(rc3 ^ ref));
+
+      uint h = h0;
+      uint rot = 0u;
+      if (h1 < h) { h = h1; rot = 1u; }
+      if (h2 < h) { h = h2; rot = 2u; }
+      if (h3 < h) { h = h3; rot = 3u; }
+
+      if (h <= max_h) {
+        uint key = (h << 24) | (idx << 2) | rot;
+        best_key = min(best_key, key);
+      }
+    }
+
+    uint sg_best = simd_min(best_key);
+    if (simd_lane == 0u) {
+      s_sg_best[simd_gid] = sg_best;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // -----------------------------------------------------------------------
+    // Step 6e: Canonical homography & CCW corners, atomic detection append
+    // -----------------------------------------------------------------------
+    if (lid == 0u) {
+      uint best = min(s_sg_best[0], s_sg_best[1]);
+      if (best != 0xFFFFFFFFu) {
+        uint best_h   = best >> 24;
+        uint best_id  = (best >> 2) & 0x3FFFFFu;
+        uint best_rot = best & 3u;
+
+        // Exact integer cosine/sine for theta = best_rot * (pi / 2):
+        //   R = [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+        //   H_det = s_H * R
+        float c_rot = (best_rot == 0u) ? 1.0f : ((best_rot == 2u) ? -1.0f : 0.0f);
+        float s_rot = (best_rot == 1u) ? 1.0f : ((best_rot == 3u) ? -1.0f : 0.0f);
+
+        float H_det[9];
+        H_det[0] = c_rot * s_H[0] + s_rot * s_H[1];
+        H_det[1] = -s_rot * s_H[0] + c_rot * s_H[1];
+        H_det[2] = s_H[2];
+
+        H_det[3] = c_rot * s_H[3] + s_rot * s_H[4];
+        H_det[4] = -s_rot * s_H[3] + c_rot * s_H[4];
+        H_det[5] = s_H[5];
+
+        H_det[6] = c_rot * s_H[6] + s_rot * s_H[7];
+        H_det[7] = -s_rot * s_H[6] + c_rot * s_H[7];
+        H_det[8] = s_H[8]; // 1.0f
+
+        float2 center = s6_project_priv(H_det,  0.0f,  0.0f);
+        // Official AprilTag 3 CCW corner ordering (apriltag.c L1002-1012):
+        //   p[0] = H(-1, +1) [BL], p[1] = H(+1, +1) [BR],
+        //   p[2] = H(+1, -1) [TR], p[3] = H(-1, -1) [TL]
+        float2 c0 = s6_project_priv(H_det, -1.0f,  1.0f);
+        float2 c1 = s6_project_priv(H_det,  1.0f,  1.0f);
+        float2 c2 = s6_project_priv(H_det,  1.0f, -1.0f);
+        float2 c3 = s6_project_priv(H_det, -1.0f, -1.0f);
+
+        device atomic_uint* raw_cnt_ptr =
+            reinterpret_cast<device atomic_uint*>(&counters->raw_detection_count);
+        uint slot = atomic_fetch_add_explicit(raw_cnt_ptr, 1u, memory_order_relaxed);
+        if (slot < params.max_detections) {
+          GpuTagDetection det;
+          det.tag_id          = int32_t(best_id);
+          det.family_id       = family_descs[fidx].family_id;
+          det.hamming         = best_h;
+          det.rotation        = best_rot;
+          det.decision_margin = s_margin;
+          det.goodness        = 0.0f;
+          det.center[0]       = center.x;
+          det.center[1]       = center.y;
+          det.corners[0]      = c0.x; det.corners[1] = c0.y;
+          det.corners[2]      = c1.x; det.corners[3] = c1.y;
+          det.corners[4]      = c2.x; det.corners[5] = c2.y;
+          det.corners[6]      = c3.x; det.corners[7] = c3.y;
+          for (uint k = 0u; k < 9u; ++k) {
+            det.homography[k] = H_det[k];
+          }
+          det.valid  = 1u;
+          det._pad[0] = 0u;
+          det._pad[1] = 0u;
+          detections[slot] = det;
+        } else {
+          device atomic_uint* ovf_ptr =
+              reinterpret_cast<device atomic_uint*>(&counters->overflow_flags);
+          atomic_fetch_or_explicit(ovf_ptr, GPU_APRILTAG_OVERFLOW_DETECTIONS, memory_order_relaxed);
+        }
+      }
+    }
+
+    // Barrier before next family reuses shared buffers.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// ===========================================================================
+// Stage 6b: Write Indirect Dispatch Args for Stage 7 NMS (1 thread)
+// ===========================================================================
+kernel void write_nms_indirect_args(
+    constant GpuFrameParams&    params        [[buffer(0)]],
+    device GpuPipelineCounters* counters      [[buffer(1)]],
+    device GpuIndirectArgTable* indirect_args [[buffer(2)]],
+    uint                        gid           [[thread_position_in_grid]])
+{
+  if (gid != 0u) {
+    return;
+  }
+  uint raw_count = counters->raw_detection_count;
+  if (raw_count > params.max_detections) {
+    counters->raw_detection_count = params.max_detections;
+    counters->overflow_flags |= GPU_APRILTAG_OVERFLOW_DETECTIONS;
+    raw_count = params.max_detections;
+  }
+  if (raw_count == 0u) {
+    counters->final_detection_count = 0u;
+  }
+  indirect_args->nms_tg.threadgroups_x = (raw_count > 0u) ? 1u : 0u;
+  indirect_args->nms_tg.threadgroups_y = 1u;
+  indirect_args->nms_tg.threadgroups_z = 1u;
+}
+
+// ===========================================================================
+// Stage 7: GPU Non-Maximum Suppression & Deduplication (1 TG of 64 threads)
+// ===========================================================================
+
+// Exact 2D Separating Axis Theorem (SAT) overlap test for two convex quads.
+static inline bool s6_quads_overlap_sat(
+    thread const float2* a,
+    thread const float2* b)
+{
+  // Test all 4 edge normals of quad A and 4 edge normals of quad B.
+  for (uint pass = 0u; pass < 2u; ++pass) {
+    thread const float2* poly = (pass == 0u) ? a : b;
+    for (uint e = 0u; e < 4u; ++e) {
+      float2 edge = poly[(e + 1u) & 3u] - poly[e];
+      float2 axis = float2(-edge.y, edge.x);
+      if (dot(axis, axis) < 1e-8f) {
+        continue;
+      }
+      float min_a = dot(a[0], axis), max_a = min_a;
+      float min_b = dot(b[0], axis), max_b = min_b;
+      for (uint k = 1u; k < 4u; ++k) {
+        float pa = dot(a[k], axis);
+        float pb = dot(b[k], axis);
+        min_a = min(min_a, pa); max_a = max(max_a, pa);
+        min_b = min(min_b, pb); max_b = max(max_b, pb);
+      }
+      if (max_a < min_b || max_b < min_a) {
+        return false; // Separating axis found
+      }
+    }
+  }
+  return true;
+}
+
+// Strict total order: returns true iff detection A is strictly preferred over B.
+// Matches AprilTag 3 prefer_smaller: lower hamming, higher decision_margin,
+// then deterministic corner/index tie-break.
+static inline bool s6_det_is_better(
+    device const GpuTagDetection& a, uint idx_a,
+    device const GpuTagDetection& b, uint idx_b)
+{
+  if (a.hamming != b.hamming) {
+    return a.hamming < b.hamming;
+  }
+  if (a.decision_margin != b.decision_margin) {
+    return a.decision_margin > b.decision_margin;
+  }
+  for (uint k = 0u; k < 8u; ++k) {
+    if (a.corners[k] != b.corners[k]) {
+      return a.corners[k] < b.corners[k];
+    }
+  }
+  return idx_a < idx_b;
+}
+
+static inline float4 s6_det_bbox(device const GpuTagDetection& d)
+{
+  float min_x = min(min(d.corners[0], d.corners[2]), min(d.corners[4], d.corners[6]));
+  float max_x = max(max(d.corners[0], d.corners[2]), max(d.corners[4], d.corners[6]));
+  float min_y = min(min(d.corners[1], d.corners[3]), min(d.corners[5], d.corners[7]));
+  float max_y = max(max(d.corners[1], d.corners[3]), max(d.corners[5], d.corners[7]));
+  return float4(min_x, min_y, max_x, max_y);
+}
+
+static inline bool s6_dets_conflict(
+    device const GpuTagDetection& a,
+    float4 bbox_a,
+    device const GpuTagDetection& b,
+    float4 bbox_b)
+{
+  // Fast AABB non-overlap reject.
+  if (bbox_a.z < bbox_b.x || bbox_b.z < bbox_a.x ||
+      bbox_a.w < bbox_b.y || bbox_b.w < bbox_a.y) {
+    return false;
+  }
+
+  float2 qa[4] = {
+    float2(a.corners[0], a.corners[1]),
+    float2(a.corners[2], a.corners[3]),
+    float2(a.corners[4], a.corners[5]),
+    float2(a.corners[6], a.corners[7])
+  };
+  float2 qb[4] = {
+    float2(b.corners[0], b.corners[1]),
+    float2(b.corners[2], b.corners[3]),
+    float2(b.corners[4], b.corners[5]),
+    float2(b.corners[6], b.corners[7])
+  };
+
+  // Same family & tag_id: suppress whenever convex quads overlap (matches apriltag.c).
+  if (a.family_id == b.family_id && a.tag_id == b.tag_id) {
+    return s6_quads_overlap_sat(qa, qb);
+  }
+
+  // Different IDs or families: only suppress if they occupy the exact same physical quad
+  // (very close centers AND >50% AABB IoU) so adjacent tags in a board never conflict.
+  float inter_w = max(0.0f, min(bbox_a.z, bbox_b.z) - max(bbox_a.x, bbox_b.x));
+  float inter_h = max(0.0f, min(bbox_a.w, bbox_b.w) - max(bbox_a.y, bbox_b.y));
+  float inter_area = inter_w * inter_h;
+  float area_a = max(1e-3f, (bbox_a.z - bbox_a.x) * (bbox_a.w - bbox_a.y));
+  float area_b = max(1e-3f, (bbox_b.z - bbox_b.x) * (bbox_b.w - bbox_b.y));
+  float iou = inter_area / max(1e-3f, area_a + area_b - inter_area);
+  if (iou <= 0.5f) {
+    return false;
+  }
+
+  float2 ca = float2(a.center[0], a.center[1]);
+  float2 cb = float2(b.center[0], b.center[1]);
+  float size_a = min(bbox_a.z - bbox_a.x, bbox_a.w - bbox_a.y);
+  float size_b = min(bbox_b.z - bbox_b.x, bbox_b.w - bbox_b.y);
+  float thresh = 0.25f * min(size_a, size_b);
+  float2 cd = ca - cb;
+  if (dot(cd, cd) > thresh * thresh) {
+    return false;
+  }
+  return s6_quads_overlap_sat(qa, qb);
+}
+
+kernel void nms_deduplicate_detections(
+    constant GpuFrameParams&    params     [[buffer(0)]],
+    device GpuTagDetection*     detections [[buffer(1)]],
+    device GpuPipelineCounters* counters   [[buffer(2)]],
+    uint                        lid        [[thread_index_in_threadgroup]])
+{
+  uint n = min(min(counters->raw_detection_count, params.max_detections), S6_MAX_NMS_DETS);
+  if (n == 0u) {
+    if (lid == 0u) {
+      counters->final_detection_count = 0u;
+    }
+    return;
+  }
+
+  threadgroup uint8_t s_suppressed[S6_MAX_NMS_DETS];
+
+  // Parallel pairwise suppression: mark detection i suppressed if any strictly
+  // preferred detection j conflicts with i.
+  for (uint i = lid; i < n; i += 64u) {
+    device const GpuTagDetection& det_i = detections[i];
+    float4 bbox_i = s6_det_bbox(det_i);
+    uint8_t suppressed = (det_i.valid == 0u) ? 1u : 0u;
+
+    if (suppressed == 0u) {
+      for (uint j = 0u; j < n; ++j) {
+        if (j == i) continue;
+        device const GpuTagDetection& det_j = detections[j];
+        if (det_j.valid == 0u) continue;
+        if (!s6_det_is_better(det_j, j, det_i, i)) {
+          continue;
+        }
+        float4 bbox_j = s6_det_bbox(det_j);
+        if (s6_dets_conflict(det_i, bbox_i, det_j, bbox_j)) {
+          suppressed = 1u;
+          break;
+        }
+      }
+    }
+    s_suppressed[i] = suppressed;
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Race-free in-place compaction in thread 0 (dst <= i always holds).
+  if (lid == 0u) {
+    uint dst = 0u;
+    for (uint i = 0u; i < n; ++i) {
+      if (s_suppressed[i] == 0u) {
+        if (dst != i) {
+          detections[dst] = detections[i];
+        }
+        detections[dst].valid = 1u;
+        dst++;
+      }
+    }
+    for (uint i = dst; i < n; ++i) {
+      detections[i].valid = 0u;
+    }
+    counters->final_detection_count = dst;
+  }
+}
