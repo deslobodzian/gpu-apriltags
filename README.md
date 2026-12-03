@@ -2,6 +2,12 @@
 
 A **100% GPU-resident C++20 AprilTags detection, tracking, and 6-DoF pose estimation library for Apple Silicon (Apple Metal)** with **zero intermediate CPU roundtrips**, **zero external dependencies**, and **0% CPU usage during GPU detection**.
 
+<p align="center">
+  <img src="docs/media/gpu_vs_napa_showcase.gif" alt="gpu-apriltags Phase 0-3 vs NAPA Showcase" width="880" />
+  <br />
+  <em>Real Apple M4 Pro frames &amp; live timings: <code>DirectEsmTracking</code> vs NAPA, 5-dispatch <code>SparseMegakernel</code> at 4K, 150° fisheye Stage 6.5 photometric refinement (44.2× tighter), and FP64 IMU/4-cam pose (<a href="docs/media/gpu_vs_napa_showcase.mp4">full-res MP4</a>).</em>
+</p>
+
 `gpu-apriltags` combines three composable GPU detection architectures with a backend-agnostic pure-C++20 FP64 6-DoF Pose & Ambiguity Engine:
 
 - **Pure C++20 public API** (zero Objective-C headers exposed; zero external dependencies beyond macOS `Metal.framework` & `Foundation.framework`; works with Command Line Tools alone—no full Xcode required).

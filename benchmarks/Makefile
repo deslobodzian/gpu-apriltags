@@ -50,6 +50,7 @@ NAPA_NATIVE := $(NAPA_DIR)/src/napa_vision/_native
 NAPA_OBJ := $(BUILD_DIR)/napa_core.o
 BIN_NAPA_BENCH := $(BUILD_DIR)/bench_vs_napa
 BIN_STAGE_DUMP := $(BUILD_DIR)/stage_dump
+BIN_MEDIA_DUMP := $(BUILD_DIR)/dump_vs_napa_media
 
 .PHONY: all gpu gpu-objs test test-gpu test-pose test-realworld test-all bench bench-gpu bench-realworld bench-napa clean
 
@@ -135,6 +136,11 @@ $(BIN_NAPA_BENCH): $(BENCH_DIR)/bench_vs_napa.cpp $(BENCH_DIR)/bench_common.hpp 
 $(BIN_STAGE_DUMP): $(BENCH_DIR)/stage_dump.cpp $(NAPA_OBJ) $(SCENE_GEN_OBJ) $(LIB_APRILTAG) $(LIB_GPU_APRILTAGS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS_GPU) -DHAVE_NAPA -I$(NAPA_NATIVE) $< $(NAPA_OBJ) $(SCENE_GEN_OBJ) $(LIB_GPU_APRILTAGS) $(LIB_APRILTAG) -o $@ $(LDFLAGS_GPU)
+
+# Real-data media dump for scripts/render_vs_napa_video.py
+$(BIN_MEDIA_DUMP): $(BENCH_DIR)/dump_vs_napa_media.cpp $(BENCH_DIR)/bench_common.hpp $(TESTS_DIR)/realworld_scene_generator.hpp $(NAPA_OBJ) $(SCENE_GEN_OBJ) $(LIB_APRILTAG) $(LIB_GPU_APRILTAGS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS_GPU) -I$(NAPA_NATIVE) $< $(NAPA_OBJ) $(SCENE_GEN_OBJ) $(LIB_GPU_APRILTAGS) $(LIB_APRILTAG) -o $@ $(LDFLAGS_GPU)
 
 test: $(BIN_TEST)
 	$(BIN_TEST)
