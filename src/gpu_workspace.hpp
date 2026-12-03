@@ -28,10 +28,12 @@ struct GpuFrameSlot {
   uint32_t max_quads = 8192;
   uint32_t max_detections = 512;
   uint32_t max_roi_hints = 256;
+  uint32_t max_esm_tracks = 256;
 
   // Shared staging/I/O buffers (MTLResourceStorageModeShared)
   id<MTLBuffer> input_staging = nil;  // full_w * full_h bytes (used only if input isn't SharedImageBuffer / page-aligned)
   id<MTLBuffer> roi_hints = nil;      // max_roi_hints * sizeof(GpuRoiHintRect)
+  id<MTLBuffer> esm_inputs = nil;     // max_esm_tracks * sizeof(GpuEsmTrackInput)
   id<MTLBuffer> detections = nil;     // max_detections * sizeof(GpuTagDetection)
   id<MTLBuffer> counters = nil;       // sizeof(GpuPipelineCounters)
 
@@ -58,6 +60,25 @@ struct GpuFrameSlot {
   id<MTLBuffer> candidate_quads = nil;      // max_quads * sizeof(GpuCandidateQuad)
   id<MTLBuffer> indirect_args = nil;        // sizeof(GpuIndirectArgTable)
 
+  // Phase 3B: Lazily allocated SparseMegakernel buffers (0 bytes in DenseAprilTag3 mode!)
+  size_t   cap_sparse_pyr_bytes = 0;
+  uint32_t cap_sparse_tmm = 0;
+  uint32_t cap_sparse_regions = 0;
+  uint32_t cap_sparse_blocks = 0;
+  uint32_t max_sparse_blobs = 65536;
+  uint32_t max_sparse_raw_crops = 8192;
+  uint32_t max_sparse_crops = 4096;
+
+  id<MTLBuffer> sparse_pyr = nil;
+  id<MTLBuffer> sparse_tile_mm = nil;
+  id<MTLBuffer> sparse_region_noise = nil;
+  id<MTLBuffer> sparse_block_active = nil;
+  id<MTLBuffer> sparse_border_blocks = nil;
+  id<MTLBuffer> sparse_border_ids = nil;
+  id<MTLBuffer> sparse_blobs = nil;
+  id<MTLBuffer> sparse_raw_crops = nil;
+  id<MTLBuffer> sparse_crops = nil;
+
   // Ensure all buffers are large enough for (full_w, full_h) and (work_w, work_h).
   void ensure_capacity(id<MTLDevice> device,
                        uint32_t full_w,
@@ -65,6 +86,13 @@ struct GpuFrameSlot {
                        uint32_t work_w,
                        uint32_t work_h,
                        uint32_t tile_size);
+
+  // Lazily allocate only the compact SparseMegakernel workspace buffers.
+  void ensure_sparse_capacity(id<MTLDevice> device,
+                              const GpuSparseParams& sp,
+                              uint32_t num_pols,
+                              size_t pyr_bytes,
+                              uint32_t total_tmm);
 
   // Wrap or stage a host ImageView into an MTLBuffer for GPU consumption.
   // Returns the MTLBuffer and outputs the effective row stride in bytes.

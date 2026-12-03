@@ -110,6 +110,17 @@ class GpuAprilTagDetector {
   AsyncTicket detect_async(const SharedImageBuffer& image,
                            std::span<const RoiRect> external_rois);
 
+  // Single-command-buffer multi-camera batch detection.
+  // Encodes all K camera views (potentially heterogeneous resolutions/intrinsics)
+  // into ONE MTLCommandBuffer and waits once, amortizing Metal sync overhead and
+  // overlapping independent camera dispatches across GPU cores.
+  std::vector<DetectionResult> detect_batch(const std::vector<ImageView>& views);
+  std::vector<DetectionResult> detect_batch(const std::vector<ImageView>& views,
+                                            std::span<const CameraIntrinsics> per_cam_intrinsics);
+  std::vector<DetectionResult> detect_batch(const std::vector<const SharedImageBuffer*>& views);
+  std::vector<DetectionResult> detect_batch(const std::vector<const SharedImageBuffer*>& views,
+                                            std::span<const CameraIntrinsics> per_cam_intrinsics);
+
   // Runtime configuration & ROI controls.
   const DetectorConfig& config() const noexcept;
   void set_roi_config(const RoiConfig& roi_config);

@@ -173,11 +173,16 @@ public:
         cfg.max_hamming = 2;
         cfg.roi.mode = roi_mode;
         detector_ = std::make_unique<gpu_apriltags::GpuAprilTagDetector>(cfg);
-        const char* roi = roi_mode == gpu_apriltags::RoiMode::Disabled           ? "roi_off"
-                          : roi_mode == gpu_apriltags::RoiMode::TemporalTracking ? "roi_temporal"
-                                                                                 : "roi_auto";
+        const char* roi = roi_mode == gpu_apriltags::RoiMode::Disabled            ? "roi_off"
+                          : roi_mode == gpu_apriltags::RoiMode::TemporalTracking  ? "roi_temporal"
+                          : roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking ? "esm_track"
+                                                                                  : "roi_auto";
         std::ostringstream oss;
-        oss << "metal_" << roi << "_dec" << std::fixed << std::setprecision(1) << quad_decimate;
+        if (roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking) {
+            oss << "metal_esm_track_sync";
+        } else {
+            oss << "metal_" << roi << "_dec" << std::fixed << std::setprecision(1) << quad_decimate;
+        }
         name_ = oss.str();
     }
 
@@ -211,6 +216,8 @@ public:
     void detect(const bench::ImageView& img, std::vector<bench::Detection>& out) override {
         load(img);
         const gpu_apriltags::DetectionResult res = detector_->detect(*buf_);
+        last_gpu_ms_ = res.stats.timings.total_gpu_ms;
+        last_was_esm_ = (res.stats.active_tiles == 0u && res.stats.final_detections > 0u);
         out.clear();
         for (const auto& t : res.detections) {
             bench::Detection d{};
@@ -223,7 +230,143 @@ public:
         }
     }
 
+    double last_gpu_ms() const noexcept { return last_gpu_ms_; }
+    bool last_was_esm() const noexcept { return last_was_esm_; }
+
 private:
+    std::unique_ptr<gpu_apriltags::GpuAprilTagDetector> detector_;
+    std::optional<gpu_apriltags::SharedImageBuffer> buf_;
+    const uint8_t* last_src_ = nullptr;
+    double last_gpu_ms_ = 0.0;
+    bool last_was_esm_ = false;
+    std::string name_;
+};
+
+// ---------------------------------------------------------------------------
+// gpu_apriltags (Metal) Phase 3B SparseMegakernel (sync & 2-deep pipelined async)
+// ---------------------------------------------------------------------------
+class GpuSparseBackend final : public bench::IDetectorBackend {
+public:
+    explicit GpuSparseBackend(uint32_t min_tag_px, bool async_mode = false)
+        : async_mode_(async_mode) {
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+        cfg.min_tag_px = min_tag_px;
+        cfg.refine_edges = true;
+        cfg.max_hamming = 2;
+        cfg.inflight_frames = async_mode ? 2u : 1u;
+        detector_ = std::make_unique<gpu_apriltags::GpuAprilTagDetector>(cfg);
+        std::ostringstream oss;
+        oss << "metal_sparse_min" << min_tag_px << (async_mode ? "_async" : "");
+        name_ = oss.str();
+    }
+
+    std::string name() const override { return name_; }
+
+    void prepare(int width, int height) override {
+        detector_->warmup(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+        if (!buf_ || static_cast<int>(buf_->width()) != width || static_cast<int>(buf_->height()) != height) {
+            buf_.emplace(detector_->allocate_shared_image(static_cast<uint32_t>(width),
+                                                          static_cast<uint32_t>(height), 64));
+        }
+        last_src_ = nullptr;
+    }
+
+    void load(const bench::ImageView& img) {
+        if (img.data == last_src_) return;
+        uint8_t* dst = buf_->data();
+        const uint32_t dst_stride = buf_->stride();
+        for (int y = 0; y < img.height; ++y) {
+            std::memcpy(dst + static_cast<size_t>(y) * dst_stride,
+                        img.data + static_cast<size_t>(y) * static_cast<size_t>(img.stride),
+                        static_cast<size_t>(img.width));
+        }
+        last_src_ = img.data;
+    }
+
+    static void convert_dets(const gpu_apriltags::DetectionResult& res, std::vector<bench::Detection>& out) {
+        out.clear();
+        for (const auto& t : res.detections) {
+            bench::Detection d{};
+            d.id = t.id;
+            d.hamming = t.hamming;
+            d.decision_margin = t.decision_margin;
+            d.center = {t.center[0], t.center[1]};
+            for (size_t c = 0; c < 4; ++c) d.corners[c] = {t.corners[c][0], t.corners[c][1]};
+            out.push_back(d);
+        }
+    }
+
+    void detect(const bench::ImageView& img, std::vector<bench::Detection>& out) override {
+        load(img);
+        const gpu_apriltags::DetectionResult res = detector_->detect(*buf_);
+        convert_dets(res, out);
+    }
+
+    // Pipelined 2-deep async still-frame throughput benchmark (per-frame wall time).
+    bench::BenchResult run_async_adaptive(const bench::TestScene& scene,
+                                          int warmup_iters,
+                                          int min_timed,
+                                          int max_timed,
+                                          double target_budget_ms) {
+        using Clock = std::chrono::steady_clock;
+        bench::ImageView view{scene.image.data(), scene.width, scene.height, scene.width};
+        prepare(scene.width, scene.height);
+        load(view);
+
+        std::vector<bench::Detection> dets;
+        double last_ms = 1.0;
+        {
+            auto prev = detector_->detect_async(*buf_);
+            for (int i = 0; i < warmup_iters; ++i) {
+                const auto t0 = Clock::now();
+                auto next = detector_->detect_async(*buf_);
+                auto res = prev.wait();
+                const auto t1 = Clock::now();
+                last_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                prev = std::move(next);
+                if (i + 1 == warmup_iters) convert_dets(res, dets);
+            }
+            (void)prev.wait();
+        }
+
+        int timed_iters = max_timed;
+        if (last_ms > 0.05) {
+            timed_iters = static_cast<int>(std::round(target_budget_ms / last_ms));
+        }
+        timed_iters = std::clamp(timed_iters, min_timed, max_timed);
+
+        std::vector<double> samples_ms;
+        samples_ms.reserve(static_cast<size_t>(timed_iters));
+        auto prev = detector_->detect_async(*buf_);
+        for (int i = 0; i < timed_iters; ++i) {
+            const auto t0 = Clock::now();
+            auto next = detector_->detect_async(*buf_);
+            auto res = prev.wait();
+            const auto t1 = Clock::now();
+            samples_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            prev = std::move(next);
+            if (i + 1 == timed_iters) convert_dets(res, dets);
+        }
+        (void)prev.wait();
+
+        bench::BenchResult out{};
+        out.backend_name = name_;
+        out.scene_name = scene.name;
+        out.scene_type = scene.type;
+        out.width = scene.width;
+        out.height = scene.height;
+        out.tag_area_fraction = scene.tag_area_fraction;
+        out.latency = bench::summarize_latencies(std::move(samples_ms), warmup_iters);
+        out.accuracy = bench::evaluate_detections(scene.ground_truth, dets);
+        return out;
+    }
+
+    bool is_async() const noexcept { return async_mode_; }
+
+private:
+    bool async_mode_ = false;
     std::unique_ptr<gpu_apriltags::GpuAprilTagDetector> detector_;
     std::optional<gpu_apriltags::SharedImageBuffer> buf_;
     const uint8_t* last_src_ = nullptr;
@@ -238,6 +381,7 @@ struct StreamResult {
     int width = 0;
     int height = 0;
     bench::LatencyStats latency{};
+    double esm_gpu_med_ms = 0.0;
     int gt = 0;
     int tp = 0;
     int fp = 0;
@@ -257,6 +401,7 @@ StreamResult run_stream(Backend& backend, const std::vector<bench::TestScene>& s
     out.height = h;
 
     std::vector<double> samples;
+    std::vector<double> esm_gpu_samples;
     std::vector<bench::Detection> dets;
     double sum_sq = 0.0;
     for (int loop = 0; loop <= loops; ++loop) {  // loop 0 is warmup
@@ -269,6 +414,11 @@ StreamResult run_stream(Backend& backend, const std::vector<bench::TestScene>& s
             const auto t1 = Clock::now();
             if (loop == 0) continue;
             samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            if constexpr (requires { backend.last_was_esm(); }) {
+                if (backend.last_was_esm() && backend.last_gpu_ms() > 0.0) {
+                    esm_gpu_samples.push_back(backend.last_gpu_ms());
+                }
+            }
             if (loop == 1) {
                 const bench::AccuracyStats acc = bench::evaluate_detections(frame.ground_truth, dets);
                 out.gt += acc.gt_count;
@@ -279,6 +429,127 @@ StreamResult run_stream(Backend& backend, const std::vector<bench::TestScene>& s
         }
     }
     out.latency = bench::summarize_latencies(std::move(samples), static_cast<int>(stream.size()));
+    if (!esm_gpu_samples.empty()) {
+        std::sort(esm_gpu_samples.begin(), esm_gpu_samples.end());
+        out.esm_gpu_med_ms = esm_gpu_samples[esm_gpu_samples.size() / 2];
+    }
+    if (out.tp > 0) out.rms_px = std::sqrt(sum_sq / (4.0 * out.tp));
+    return out;
+}
+
+// Pipelined async runner for DirectEsmTracking (ring of pre-loaded SharedImageBuffers)
+StreamResult run_esm_stream_async(const std::vector<bench::TestScene>& stream, int loops, uint32_t inflight_depth = 2) {
+    using Clock = std::chrono::steady_clock;
+    const int w = stream.front().width;
+    const int h = stream.front().height;
+
+    gpu_apriltags::DetectorConfig cfg{};
+    cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+    cfg.quad_decimate = 2.0f;
+    cfg.refine_edges = true;
+    cfg.max_hamming = 2;
+    cfg.inflight_frames = inflight_depth;
+    cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+    cfg.roi.temporal_refresh_interval = 15;
+
+    gpu_apriltags::GpuAprilTagDetector det(cfg);
+    det.warmup(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+
+    std::vector<gpu_apriltags::SharedImageBuffer> bufs;
+    bufs.reserve(stream.size());
+    for (const auto& sc : stream) {
+        auto sb = det.allocate_shared_image(static_cast<uint32_t>(w), static_cast<uint32_t>(h), 64);
+        uint8_t* dst = sb.data();
+        const uint32_t stride = sb.stride();
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(dst + static_cast<size_t>(y) * stride,
+                        sc.image.data() + static_cast<size_t>(y) * static_cast<size_t>(w),
+                        static_cast<size_t>(w));
+        }
+        bufs.push_back(std::move(sb));
+    }
+
+    StreamResult out{};
+    out.backend = "metal_esm_track_async";
+    out.width = w;
+    out.height = h;
+
+    std::vector<double> samples;
+    std::vector<double> esm_gpu_samples;
+    std::vector<bench::Detection> dets;
+    double sum_sq = 0.0;
+    const size_t depth = std::clamp<size_t>(inflight_depth, 1u, 3u);
+
+    for (int loop = 0; loop <= loops; ++loop) {
+        det.reset_temporal_roi();
+        std::vector<gpu_apriltags::AsyncTicket> ring(depth);
+        std::vector<bool> active(depth, false);
+        std::vector<size_t> slot_frame(depth, 0);
+
+        auto record_result = [&](size_t frame_idx, const gpu_apriltags::DetectionResult& res) {
+            if (loop == 0) return;
+            if (res.stats.active_tiles == 0u && res.stats.final_detections > 0u &&
+                res.stats.timings.total_gpu_ms > 0.0) {
+                esm_gpu_samples.push_back(res.stats.timings.total_gpu_ms);
+            }
+            if (loop == 1) {
+                dets.clear();
+                for (const auto& t : res.detections) {
+                    bench::Detection d{};
+                    d.id = t.id;
+                    d.hamming = t.hamming;
+                    d.decision_margin = t.decision_margin;
+                    d.center = {t.center[0], t.center[1]};
+                    for (size_t c = 0; c < 4; ++c) d.corners[c] = {t.corners[c][0], t.corners[c][1]};
+                    dets.push_back(d);
+                }
+                const bench::AccuracyStats acc =
+                    bench::evaluate_detections(stream[frame_idx].ground_truth, dets);
+                out.gt += acc.gt_count;
+                out.tp += acc.tp;
+                out.fp += acc.fp;
+                sum_sq += acc.rms_corner_err_px * acc.rms_corner_err_px * 4.0 * acc.tp;
+            }
+        };
+
+        const auto loop_t0 = Clock::now();
+        // Frame 0: acquire initial tracked tags (timed inside total loop latency)
+        record_result(0, det.detect(bufs[0]));
+
+        // Frames 1..N-1: 3-deep pipelined async tracking (with periodic keyframe refresh)
+        for (size_t f = 1; f < stream.size(); ++f) {
+            const size_t s = (f - 1) % depth;
+            if (active[s]) {
+                record_result(slot_frame[s], ring[s].wait());
+                active[s] = false;
+            }
+            ring[s] = det.detect_async(bufs[f]);
+            slot_frame[s] = f;
+            active[s] = true;
+        }
+        // Drain remaining in-flight tickets in submission order
+        for (size_t k = 0; k < depth; ++k) {
+            const size_t f = (stream.size() > depth) ? (stream.size() - depth + k) : (1 + k);
+            if (f >= stream.size()) continue;
+            const size_t s = (f - 1) % depth;
+            if (active[s]) {
+                record_result(slot_frame[s], ring[s].wait());
+                active[s] = false;
+            }
+        }
+        const auto loop_t1 = Clock::now();
+        if (loop > 0) {
+            const double avg_frame_ms =
+                std::chrono::duration<double, std::milli>(loop_t1 - loop_t0).count() /
+                static_cast<double>(stream.size());
+            samples.push_back(avg_frame_ms);
+        }
+    }
+    out.latency = bench::summarize_latencies(std::move(samples), static_cast<int>(stream.size()));
+    if (!esm_gpu_samples.empty()) {
+        std::sort(esm_gpu_samples.begin(), esm_gpu_samples.end());
+        out.esm_gpu_med_ms = esm_gpu_samples[esm_gpu_samples.size() / 2];
+    }
     if (out.tp > 0) out.rms_px = std::sqrt(sum_sq / (4.0 * out.tp));
     return out;
 }
@@ -326,6 +597,7 @@ int main(int argc, char** argv) {
     double budget_ms = 400.0;
     int stream_loops = 10;
     bool with_cpu = true;
+    bool stream_only = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -333,6 +605,8 @@ int main(int argc, char** argv) {
             csv_path = argv[++i];
         } else if (arg == "--no-cpu") {
             with_cpu = false;
+        } else if (arg == "--stream-only") {
+            stream_only = true;
         } else if (arg == "--quick") {
             warmup = 3;
             min_timed = 10;
@@ -352,37 +626,48 @@ int main(int argc, char** argv) {
               << "CPU: " << hw.cpu_brand << " (" << hw.perf_cores << "P + " << hw.eff_cores << "E) | GPU: "
               << dev.name << "\n";
 
-    const auto suite = bench::generate_standard_suite();
-
-    std::vector<std::unique_ptr<bench::IDetectorBackend>> backends;
-    backends.push_back(std::make_unique<NapaBackend>(22, 1));
-    backends.push_back(std::make_unique<NapaBackend>(22, 8));
-    backends.push_back(std::make_unique<NapaBackend>(16, 1));
-    backends.push_back(std::make_unique<GpuBackend>(gpu_apriltags::RoiMode::AutoTileFilter, 1.0f));
-    backends.push_back(std::make_unique<GpuBackend>(gpu_apriltags::RoiMode::AutoTileFilter, 2.0f));
-    if (with_cpu) {
-        backends.push_back(std::make_unique<CpuAprilTagBackend>(2.0f, 1));
-        backends.push_back(std::make_unique<CpuAprilTagBackend>(2.0f, 8));
-    }
-
     std::vector<bench::BenchResult> all;
-    std::vector<std::string> names;
-    for (auto& b : backends) {
-        names.push_back(b->name());
-        std::cout << "\nRunning " << b->name() << " ...\n";
-        std::vector<bench::BenchResult> group;
-        for (const auto& sc : suite) {
-            group.push_back(bench::run_benchmark_adaptive(*b, sc, warmup, min_timed, max_timed, budget_ms));
+    if (!stream_only) {
+        const auto suite = bench::generate_standard_suite();
+
+        std::vector<std::unique_ptr<bench::IDetectorBackend>> backends;
+        backends.push_back(std::make_unique<NapaBackend>(22, 1));
+        backends.push_back(std::make_unique<NapaBackend>(22, 8));
+        backends.push_back(std::make_unique<NapaBackend>(16, 1));
+        backends.push_back(std::make_unique<GpuSparseBackend>(22, false));
+        backends.push_back(std::make_unique<GpuSparseBackend>(22, true));
+        backends.push_back(std::make_unique<GpuSparseBackend>(16, false));
+        backends.push_back(std::make_unique<GpuSparseBackend>(16, true));
+        backends.push_back(std::make_unique<GpuBackend>(gpu_apriltags::RoiMode::AutoTileFilter, 1.0f));
+        backends.push_back(std::make_unique<GpuBackend>(gpu_apriltags::RoiMode::AutoTileFilter, 2.0f));
+        if (with_cpu) {
+            backends.push_back(std::make_unique<CpuAprilTagBackend>(2.0f, 1));
+            backends.push_back(std::make_unique<CpuAprilTagBackend>(2.0f, 8));
         }
-        bench::print_markdown_table(std::cout, group);
-        all.insert(all.end(), group.begin(), group.end());
+
+        std::vector<std::string> names;
+        for (auto& b : backends) {
+            names.push_back(b->name());
+            std::cout << "\nRunning " << b->name() << " ...\n";
+            std::vector<bench::BenchResult> group;
+            auto* sparse_b = dynamic_cast<GpuSparseBackend*>(b.get());
+            for (const auto& sc : suite) {
+                if (sparse_b && sparse_b->is_async()) {
+                    group.push_back(sparse_b->run_async_adaptive(sc, warmup, min_timed, max_timed, budget_ms));
+                } else {
+                    group.push_back(bench::run_benchmark_adaptive(*b, sc, warmup, min_timed, max_timed, budget_ms));
+                }
+            }
+            bench::print_markdown_table(std::cout, group);
+            all.insert(all.end(), group.begin(), group.end());
+        }
+        print_pivot(all, names);
     }
-    print_pivot(all, names);
 
     // Moving-tag video streams (3 tags over clutter, 30 distinct frames).
     std::cout << "\n### Moving-tag video stream (30 distinct frames, per-frame latency)\n\n"
-              << "| Backend | Res | Median (ms) | P95 (ms) | Mean (ms) | FPS (med) | TP/GT | FP | RMS corner (px) |\n"
-              << "|---|---|---:|---:|---:|---:|---:|---:|---:|\n";
+              << "| Backend | Res | Median (ms) | P95 (ms) | Mean (ms) | GPU med (ms) | FPS (med) | TP/GT | FP | RMS corner (px) |\n"
+              << "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n";
     const std::pair<int, int> stream_res[] = {{1280, 720}, {1920, 1080}, {3840, 2160}};
     for (const auto& [w, h] : stream_res) {
         const auto stream = bench::generate_temporal_stream(w, h, 30);
@@ -395,16 +680,35 @@ int main(int argc, char** argv) {
             NapaBackend b(22, 8);
             rows.push_back(run_stream(b, stream, stream_loops));
         }
+        {
+            GpuSparseBackend s22(22, false);
+            rows.push_back(run_stream(s22, stream, stream_loops));
+        }
+        {
+            GpuSparseBackend s16(16, false);
+            rows.push_back(run_stream(s16, stream, stream_loops));
+        }
         for (float dec : {1.0f, 2.0f}) {
             GpuBackend a(gpu_apriltags::RoiMode::AutoTileFilter, dec);
             rows.push_back(run_stream(a, stream, stream_loops));
             GpuBackend t(gpu_apriltags::RoiMode::TemporalTracking, dec);
             rows.push_back(run_stream(t, stream, stream_loops));
         }
+        {
+            GpuBackend esm_sync(gpu_apriltags::RoiMode::DirectEsmTracking, 2.0f);
+            rows.push_back(run_stream(esm_sync, stream, stream_loops));
+        }
+        rows.push_back(run_esm_stream_async(stream, stream_loops, 3));
         for (const auto& r : rows) {
             std::cout << "| " << r.backend << " | " << r.width << "x" << r.height << std::fixed << " | "
                       << std::setprecision(3) << r.latency.median_ms << " | " << r.latency.p95_ms << " | "
-                      << r.latency.mean_ms << " | " << std::setprecision(0) << r.latency.fps_median << " | "
+                      << r.latency.mean_ms << " | ";
+            if (r.esm_gpu_med_ms > 0.0) {
+                std::cout << std::setprecision(3) << r.esm_gpu_med_ms;
+            } else {
+                std::cout << "—";
+            }
+            std::cout << " | " << std::setprecision(0) << r.latency.fps_median << " | "
                       << r.tp << "/" << r.gt << " | " << r.fp << " | " << std::setprecision(3) << r.rms_px
                       << " |\n";
         }

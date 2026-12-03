@@ -727,6 +727,1115 @@ void test_phase1_precision_and_hygiene(const std::string& shader_dir) {
     }
 }
 
+void test_phase3c_photometric_and_batch(const std::string& shader_dir) {
+    std::cout << "\n--- Test 5: Phase 3C (Stage 6.5 Photometric Refinement & Single-CB detect_batch) ---\n";
+
+    // 5a. Stage 6.5 photometric interior-edge refinement across all 4 built-in tag families
+    {
+        struct FamCase {
+            gpu_apriltags::TagFamilyId id;
+            const char* name;
+            int tag_id;
+        };
+        const FamCase cases[] = {
+            {gpu_apriltags::TagFamilyId::Tag36h11, "tag36h11", 42},
+            {gpu_apriltags::TagFamilyId::Tag25h9, "tag25h9", 12},
+            {gpu_apriltags::TagFamilyId::Tag16h5, "tag16h5", 7},
+            {gpu_apriltags::TagFamilyId::TagStandard41h12, "tagStandard41h12", 123},
+        };
+        for (const auto& fc : cases) {
+            bench::TagPlacement fp{};
+            fp.id = fc.tag_id;
+            fp.cx = 320.25;
+            fp.cy = 240.75;
+            fp.size_px = 128.0;
+            fp.roll_deg = 17.5;
+            fp.pitch_deg = 12.0;
+            fp.yaw_deg = -14.0;
+            const auto sc = bench::generate_family_tag_scene(fc.name, 640, 480, fp);
+            gpu_apriltags::DetectorConfig cfg{};
+            cfg.families = {fc.id};
+            cfg.refine_photometric_interior = true;
+            cfg.photometric_max_iters = 5;
+            cfg.shader_dir = shader_dir;
+            gpu_apriltags::GpuAprilTagDetector det(cfg);
+            auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+            const auto res = det.detect(sb);
+            const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(res.detections));
+            bool cov_spd = (!res.detections.empty() && res.detections[0].has_corner_cov);
+            if (cov_spd) {
+                for (int k = 0; k < 4; ++k) {
+                    const auto& c = res.detections[0].corner_cov[k];
+                    const float det_c = c[0] * c[2] - c[1] * c[1];
+                    if (!(c[0] > 0.0f && c[2] > 0.0f && det_c > 0.0f)) cov_spd = false;
+                }
+            }
+            std::ostringstream oss;
+            oss << "Stage 6.5 photometric " << fc.name << " id=" << fc.tag_id
+                << " -> TP=" << st.tp << "/" << st.gt_count << " FP=" << st.fp
+                << " rms=" << std::fixed << std::setprecision(3) << st.rms_corner_err_px
+                << "px cov_spd=" << (cov_spd ? "yes" : "no");
+            check(st.tp == 1 && st.fp == 0 && st.rms_corner_err_px < 0.06 && cov_spd, oss.str());
+        }
+    }
+
+    // 5b. Stage 6.5 photometric refinement on Brown-Conrady wide-angle distortion
+    {
+        bench::TagPlacement p{};
+        p.id = 9;
+        p.cx = 490.0;
+        p.cy = 140.0;
+        p.size_px = 140.0;
+        p.roll_deg = 12.0;
+        const auto clean = bench::generate_single_tag_scene(640, 480, p, 128.0, 0.0, 0.0, 9091);
+
+        gpu_apriltags::CameraIntrinsics cam{};
+        cam.model = gpu_apriltags::DistortionModel::BrownConrady;
+        cam.fx = 420.0f;
+        cam.fy = 420.0f;
+        cam.cx = 320.0f;
+        cam.cy = 240.0f;
+        cam.k1 = -0.28f;
+        cam.k2 = 0.07f;
+
+        auto distort_pt = [&](double ux, double uy) -> std::array<double, 2> {
+            const double x = (ux - cam.cx) / cam.fx;
+            const double y = (uy - cam.cy) / cam.fy;
+            const double r2 = x * x + y * y;
+            const double K = 1.0 + cam.k1 * r2 + cam.k2 * r2 * r2;
+            return {cam.fx * (x * K) + cam.cx, cam.fy * (y * K) + cam.cy};
+        };
+
+        auto undistort_pt = [&](double dx, double dy) -> std::array<double, 2> {
+            const double xd = (dx - cam.cx) / cam.fx;
+            const double yd = (dy - cam.cy) / cam.fy;
+            double x = xd, y = yd;
+            for (int it = 0; it < 12; ++it) {
+                const double r2 = x * x + y * y;
+                const double K = 1.0 + cam.k1 * r2 + cam.k2 * r2 * r2;
+                const double dK = cam.k1 + 2.0 * cam.k2 * r2;
+                const double fxv = x * K - xd;
+                const double fyv = y * K - yd;
+                const double j00 = K + 2.0 * x * x * dK;
+                const double j01 = 2.0 * x * y * dK;
+                const double j11 = K + 2.0 * y * y * dK;
+                const double det = j00 * j11 - j01 * j01;
+                x -= (j11 * fxv - j01 * fyv) / det;
+                y -= (-j01 * fxv + j00 * fyv) / det;
+            }
+            return {cam.fx * x + cam.cx, cam.fy * y + cam.cy};
+        };
+
+        bench::TestScene dist_sc = clean;
+        std::fill(dist_sc.image.begin(), dist_sc.image.end(), 128u);
+        for (int y = 0; y < clean.height; ++y) {
+            for (int x = 0; x < clean.width; ++x) {
+                const auto u = undistort_pt(x + 0.5, y + 0.5);
+                const double sx = u[0] - 0.5;
+                const double sy = u[1] - 0.5;
+                if (sx < 0.0 || sy < 0.0 || sx >= clean.width - 1 || sy >= clean.height - 1) continue;
+                const int x0 = static_cast<int>(std::floor(sx));
+                const int y0 = static_cast<int>(std::floor(sy));
+                const double a = sx - x0;
+                const double b = sy - y0;
+                const double v00 = clean.image[y0 * clean.width + x0];
+                const double v10 = clean.image[y0 * clean.width + x0 + 1];
+                const double v01 = clean.image[(y0 + 1) * clean.width + x0];
+                const double v11 = clean.image[(y0 + 1) * clean.width + x0 + 1];
+                const double v = (v00 + a * (v10 - v00)) * (1.0 - b) + (v01 + a * (v11 - v01)) * b;
+                dist_sc.image[y * clean.width + x] = static_cast<uint8_t>(std::clamp(std::lround(v), 0L, 255L));
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            const auto d = distort_pt(clean.ground_truth[0].corners[k][0], clean.ground_truth[0].corners[k][1]);
+            dist_sc.ground_truth[0].corners[k][0] = d[0];
+            dist_sc.ground_truth[0].corners[k][1] = d[1];
+        }
+
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.camera = cam;
+        cfg.refine_photometric_interior = true;
+        cfg.shader_dir = shader_dir;
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        auto sb = upload_shared(det, dist_sc.image.data(), dist_sc.width, dist_sc.height);
+        const auto res = det.detect(sb);
+        const auto st = bench::evaluate_detections(dist_sc.ground_truth, to_bench_dets(res.detections));
+        const bool cov_ok = (!res.detections.empty() && res.detections[0].has_corner_cov);
+        std::ostringstream oss;
+        oss << "Stage 6.5 Brown-Conrady photometric -> TP=" << st.tp << "/" << st.gt_count
+            << " FP=" << st.fp << " rms=" << std::fixed << std::setprecision(3)
+            << st.rms_corner_err_px << "px has_cov=" << (cov_ok ? "yes" : "no");
+        check(st.tp == 1 && st.fp == 0 && st.rms_corner_err_px < 0.15 && cov_ok, oss.str());
+    }
+
+    // 5c. Single-CB detect_batch() bit-exact parity vs single-frame detect()
+    //     across 4 heterogeneous views (dynamic slot growth > inflight_frames=2,
+    //     mixed resolutions, ImageView + SharedImageBuffer + photometric ON/OFF).
+    {
+        const auto sc0 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Sparse, 101});
+        const auto sc1 = bench::generate_benchmark_scene({1280, 720, bench::SceneType::Dense, 202});
+        const auto sc2 = bench::generate_benchmark_scene({1920, 1080, bench::SceneType::Sparse, 303});
+        const auto sc3 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Empty, 404});
+        const std::vector<const bench::TestScene*> scs = {&sc0, &sc1, &sc2, &sc3};
+
+        auto compare_exact = [](std::vector<gpu_apriltags::TagDetection> a,
+                                std::vector<gpu_apriltags::TagDetection> b,
+                                double& max_diff_px) -> bool {
+            if (a.size() != b.size()) return false;
+            auto cmp = [](const gpu_apriltags::TagDetection& x, const gpu_apriltags::TagDetection& y) {
+                if (x.family != y.family) return static_cast<uint32_t>(x.family) < static_cast<uint32_t>(y.family);
+                if (x.id != y.id) return x.id < y.id;
+                if (x.center[0] != y.center[0]) return x.center[0] < y.center[0];
+                return x.center[1] < y.center[1];
+            };
+            std::sort(a.begin(), a.end(), cmp);
+            std::sort(b.begin(), b.end(), cmp);
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].id != b[i].id || a[i].family != b[i].family ||
+                    a[i].hamming != b[i].hamming || a[i].rotation != b[i].rotation) {
+                    return false;
+                }
+                for (int k = 0; k < 4; ++k) {
+                    const double d = std::hypot(a[i].corners[k][0] - b[i].corners[k][0],
+                                                a[i].corners[k][1] - b[i].corners[k][1]);
+                    max_diff_px = std::max(max_diff_px, d);
+                }
+            }
+            return true;
+        };
+
+        for (bool use_photo : {false, true}) {
+            gpu_apriltags::DetectorConfig cfg{};
+            cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+            cfg.inflight_frames = 2;  // Batch of 4 forces dynamic slot growth!
+            cfg.refine_photometric_interior = use_photo;
+            cfg.shader_dir = shader_dir;
+            gpu_apriltags::GpuAprilTagDetector det(cfg);
+
+            std::vector<gpu_apriltags::ImageView> views;
+            std::vector<gpu_apriltags::SharedImageBuffer> shared_bufs;
+            std::vector<const gpu_apriltags::SharedImageBuffer*> shared_ptrs;
+            std::vector<gpu_apriltags::CameraIntrinsics> per_cam_cams(scs.size());
+            std::vector<gpu_apriltags::DetectionResult> ref_single;
+            for (size_t i = 0; i < scs.size(); ++i) {
+                views.push_back({scs[i]->image.data(), static_cast<uint32_t>(scs[i]->width),
+                                 static_cast<uint32_t>(scs[i]->height), static_cast<uint32_t>(scs[i]->width)});
+                shared_bufs.push_back(upload_shared(det, scs[i]->image.data(), scs[i]->width, scs[i]->height));
+                ref_single.push_back(det.detect(shared_bufs.back()));
+            }
+            for (auto& sb : shared_bufs) shared_ptrs.push_back(&sb);
+
+            const auto batch_views = det.detect_batch(views);
+            const auto batch_shared = det.detect_batch(shared_ptrs, per_cam_cams);
+
+            bool parity_ok = (batch_views.size() == scs.size() && batch_shared.size() == scs.size());
+            double max_view_diff = 0.0, max_shared_diff = 0.0;
+            for (size_t i = 0; i < scs.size() && parity_ok; ++i) {
+                parity_ok = parity_ok &&
+                            compare_exact(ref_single[i].detections, batch_views[i].detections, max_view_diff) &&
+                            compare_exact(ref_single[i].detections, batch_shared[i].detections, max_shared_diff);
+            }
+
+            // Verify empty batch & mismatched intrinsics validation
+            const auto empty_res = det.detect_batch(std::vector<gpu_apriltags::ImageView>{});
+            bool threw_mismatch = false;
+            try {
+                std::vector<gpu_apriltags::CameraIntrinsics> bad_intr(2);
+                (void)det.detect_batch(shared_ptrs, bad_intr);
+            } catch (const std::invalid_argument&) {
+                threw_mismatch = true;
+            }
+
+            std::ostringstream oss;
+            oss << "detect_batch 4-view heterogeneous parity (photo=" << (use_photo ? "on" : "off")
+                << ") -> max_diff_view=" << std::fixed << std::setprecision(6) << max_view_diff
+                << "px max_diff_shared=" << max_shared_diff
+                << "px empty_ok=" << (empty_res.empty() ? "yes" : "no")
+                << " mismatch_throws=" << (threw_mismatch ? "yes" : "no");
+            check(parity_ok && max_view_diff == 0.0 && max_shared_diff == 0.0 &&
+                  empty_res.empty() && threw_mismatch, oss.str());
+        }
+    }
+}
+
+void test_phase3a_direct_esm_tracker(const std::string& shader_dir) {
+    std::cout << "\n--- Test 6: Phase 3A 1-Kernel Direct ESM Homography Video Tracker ---\n";
+
+    // 5a. 30-frame 1080p moving/rotating video stream (sync DirectEsmTracking)
+    const auto stream_1080 = bench::generate_temporal_stream(1920, 1080, 30, 7777);
+    std::vector<std::vector<bench::Detection>> sync_per_frame;
+    {
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.quad_decimate = 1.0f;
+        cfg.refine_edges = true;
+        cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+        cfg.roi.temporal_refresh_interval = 15;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        det.warmup(1920, 1080);
+
+        int total_tp = 0, total_gt = 0, total_fp = 0, order_err = 0;
+        int esm_frames = 0;
+        double sum_sq = 0.0;
+        double sum_esm_gpu_ms = 0.0;
+        double sum_esm_wall_ms = 0.0;
+        bool all_cov_spd = true;
+
+        for (size_t f = 0; f < stream_1080.size(); ++f) {
+            const auto& sc = stream_1080[f];
+            auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+            const auto res = det.detect(sb);
+            const auto b_dets = to_bench_dets(res.detections);
+            sync_per_frame.push_back(b_dets);
+            const auto st = bench::evaluate_detections(sc.ground_truth, b_dets);
+            total_tp += st.tp;
+            total_gt += st.gt_count;
+            total_fp += st.fp;
+            order_err += st.corner_order_mismatches;
+            sum_sq += st.rms_corner_err_px * st.rms_corner_err_px * 4.0 * st.tp;
+
+            if (res.stats.active_tiles == 0u && res.stats.final_detections > 0u) {
+                ++esm_frames;
+                sum_esm_gpu_ms += res.stats.timings.total_gpu_ms;
+                sum_esm_wall_ms += res.stats.timings.total_wall_ms;
+            }
+            for (const auto& d : res.detections) {
+                if (!d.has_corner_cov) {
+                    all_cov_spd = false;
+                } else {
+                    for (int c = 0; c < 4; ++c) {
+                        const double sxx = d.corner_cov[c][0];
+                        const double sxy = d.corner_cov[c][1];
+                        const double syy = d.corner_cov[c][2];
+                        if (!(sxx > 0.0 && syy > 0.0 && (sxx * syy - sxy * sxy) > 0.0)) {
+                            all_cov_spd = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        const double rms = (total_tp > 0) ? std::sqrt(sum_sq / (4.0 * total_tp)) : 999.0;
+        const double avg_gpu = (esm_frames > 0) ? (sum_esm_gpu_ms / esm_frames) : 0.0;
+        const double avg_wall = (esm_frames > 0) ? (sum_esm_wall_ms / esm_frames) : 0.0;
+
+        std::ostringstream oss;
+        oss << "DirectEsmTracking 30-frame 1080p stream -> TP=" << total_tp << "/" << total_gt
+            << " FP=" << total_fp << " order_err=" << order_err
+            << " rms=" << std::fixed << std::setprecision(4) << rms << "px"
+            << " esm_frames=" << esm_frames << "/30"
+            << " avg_esm_gpu=" << std::setprecision(3) << avg_gpu << "ms"
+            << " avg_esm_wall=" << avg_wall << "ms"
+            << " cov_spd=" << (all_cov_spd ? "yes" : "no");
+        check(total_tp == total_gt && total_fp == 0 && order_err == 0 &&
+              rms < 0.05 && esm_frames >= 26 && all_cov_spd,
+              oss.str());
+    }
+
+    // 5b. Pipelined detect_async (depth=2) parity on 30-frame 1080p stream
+    {
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.quad_decimate = 1.0f;
+        cfg.refine_edges = true;
+        cfg.inflight_frames = 2;
+        cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+        cfg.roi.temporal_refresh_interval = 15;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        det.warmup(1920, 1080);
+
+        constexpr size_t kDepth = 2;
+        std::vector<gpu_apriltags::SharedImageBuffer> ring;
+        ring.reserve(kDepth);
+        for (size_t i = 0; i < kDepth; ++i) {
+            ring.push_back(det.allocate_shared_image(1920, 1080, 64));
+        }
+
+        auto copy_into = [](gpu_apriltags::SharedImageBuffer& sb, const bench::TestScene& sc) {
+            uint8_t* dst = sb.data();
+            const uint32_t stride = sb.stride();
+            for (int y = 0; y < sc.height; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * stride,
+                            sc.image.data() + static_cast<size_t>(y) * sc.width,
+                            static_cast<size_t>(sc.width));
+            }
+        };
+
+        std::vector<gpu_apriltags::AsyncTicket> tickets(kDepth);
+        std::vector<bool> active(kDepth, false);
+        std::vector<size_t> slot_frame(kDepth, 0);
+
+        int total_tp = 0, total_gt = 0, total_fp = 0, esm_frames = 0;
+        double sum_sq = 0.0;
+        double max_sync_diff = 0.0;
+
+        auto finish_slot = [&](size_t s) {
+            if (!active[s]) return;
+            const auto res = tickets[s].wait();
+            active[s] = false;
+            const size_t fi = slot_frame[s];
+            const auto b_dets = to_bench_dets(res.detections);
+            const auto st = bench::evaluate_detections(stream_1080[fi].ground_truth, b_dets);
+            total_tp += st.tp;
+            total_gt += st.gt_count;
+            total_fp += st.fp;
+            sum_sq += st.rms_corner_err_px * st.rms_corner_err_px * 4.0 * st.tp;
+            if (res.stats.active_tiles == 0u && res.stats.final_detections > 0u) ++esm_frames;
+
+            int matched = 0;
+            const double diff = rms_corner_diff_vs_cpu(b_dets, sync_per_frame[fi], matched);
+            if (matched == st.gt_count) max_sync_diff = std::max(max_sync_diff, diff);
+        };
+
+        for (size_t f = 0; f < stream_1080.size(); ++f) {
+            const size_t s = f % kDepth;
+            finish_slot(s);
+            copy_into(ring[s], stream_1080[f]);
+            tickets[s] = det.detect_async(ring[s]);
+            slot_frame[s] = f;
+            active[s] = true;
+        }
+        for (size_t s = 0; s < kDepth; ++s) finish_slot(s);
+
+        const double rms = (total_tp > 0) ? std::sqrt(sum_sq / (4.0 * total_tp)) : 999.0;
+        std::ostringstream oss;
+        oss << "DirectEsmTracking pipelined detect_async (depth=2) -> TP=" << total_tp << "/" << total_gt
+            << " FP=" << total_fp << " rms=" << std::fixed << std::setprecision(4) << rms << "px"
+            << " max_diff_vs_sync=" << max_sync_diff << "px"
+            << " esm_frames=" << esm_frames << "/30";
+        check(total_tp == total_gt && total_fp == 0 && rms < 0.05 &&
+              max_sync_diff < 0.08 && esm_frames >= 24,
+              oss.str());
+    }
+
+    // 5c. Fast motion (~22 px/frame) + rotation (6 deg/frame) + sudden 28 px jump
+    {
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+        cfg.roi.temporal_refresh_interval = 30;
+        cfg.roi.esm_max_corner_shift_px = 45.0f;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        det.warmup(1280, 720);
+
+        int tp = 0, gt = 0, fp = 0, esm_frames = 0;
+        double sum_sq = 0.0;
+        double cx = 240.0, cy = 220.0;
+        for (int f = 0; f < 10; ++f) {
+            if (f > 0) {
+                cx += 22.0;
+                cy += 10.0;
+                if (f == 5) {
+                    // Sudden unpredicted 28 px acceleration jump!
+                    cx += 24.0;
+                    cy += 14.0;
+                }
+            }
+            bench::TagPlacement p{};
+            p.id = 19;
+            p.cx = cx;
+            p.cy = cy;
+            p.size_px = 110.0;
+            p.roll_deg = -10.0 + 6.0 * f;
+            p.pitch_deg = 12.0 * std::sin(0.4 * f);
+            p.yaw_deg = 14.0 * std::cos(0.3 * f);
+            const auto sc = bench::generate_single_tag_scene(1280, 720, p, 128.0, 2.0, 0.0, 4100u + f);
+            auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+            const auto res = det.detect(sb);
+            const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(res.detections));
+            tp += st.tp;
+            gt += st.gt_count;
+            fp += st.fp;
+            sum_sq += st.rms_corner_err_px * st.rms_corner_err_px * 4.0 * st.tp;
+            if (res.stats.active_tiles == 0u && res.stats.final_detections > 0u) ++esm_frames;
+        }
+        const double rms = (tp > 0) ? std::sqrt(sum_sq / (4.0 * tp)) : 999.0;
+        std::ostringstream oss;
+        oss << "DirectEsmTracking fast motion (22px/f + 28px jump + 6deg/f) -> TP=" << tp << "/" << gt
+            << " FP=" << fp << " rms=" << std::fixed << std::setprecision(4) << rms << "px"
+            << " esm_frames=" << esm_frames << "/9";
+        check(tp == gt && fp == 0 && rms < 0.06 && esm_frames >= 7, oss.str());
+    }
+
+    // 5d. Track-loss automatic recovery (full occlusion / blank -> reappearance far away)
+    {
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+        cfg.roi.temporal_refresh_interval = 30;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        det.warmup(640, 480);
+
+        bench::TagPlacement p{};
+        p.id = 42;
+        p.cx = 200.0;
+        p.cy = 200.0;
+        p.size_px = 96.0;
+        p.roll_deg = 12.0;
+
+        // Frame 0: keyframe acquire
+        auto sc0 = bench::generate_single_tag_scene(640, 480, p, 128.0, 2.0, 0.0, 5000);
+        auto r0 = det.detect(upload_shared(det, sc0.image.data(), 640, 480));
+
+        // Frame 1: smooth ESM track
+        p.cx += 4.0; p.cy += 3.0;
+        auto sc1 = bench::generate_single_tag_scene(640, 480, p, 128.0, 2.0, 0.0, 5001);
+        auto r1 = det.detect(upload_shared(det, sc1.image.data(), 640, 480));
+
+        // Frame 2: tag disappears completely (blank frame -> must report 0 dets, 0 FP!)
+        std::vector<uint8_t> blank(640u * 480u, 128);
+        auto r2 = det.detect(upload_shared(det, blank.data(), 640, 480));
+
+        // Frame 3: tag reappears 220 px away -> automatic keyframe reacquisition!
+        p.cx = 430.0; p.cy = 310.0; p.roll_deg = -35.0;
+        auto sc3 = bench::generate_single_tag_scene(640, 480, p, 128.0, 2.0, 0.0, 5003);
+        auto r3 = det.detect(upload_shared(det, sc3.image.data(), 640, 480));
+
+        // Frame 4: resumes fast 1-kernel ESM tracking at new location
+        p.cx += 3.5; p.cy -= 2.5;
+        auto sc4 = bench::generate_single_tag_scene(640, 480, p, 128.0, 2.0, 0.0, 5004);
+        auto r4 = det.detect(upload_shared(det, sc4.image.data(), 640, 480));
+
+        const bool ok = (r0.detections.size() == 1 && r0.detections[0].id == 42) &&
+                        (r1.detections.size() == 1 && r1.detections[0].id == 42 && r1.stats.active_tiles == 0u) &&
+                        (r2.detections.empty()) &&
+                        (r3.detections.size() == 1 && r3.detections[0].id == 42) &&
+                        (r4.detections.size() == 1 && r4.detections[0].id == 42 && r4.stats.active_tiles == 0u);
+        std::ostringstream oss;
+        oss << "DirectEsmTracking track-loss & auto-recovery -> f0=" << r0.detections.size()
+            << " f1=" << r1.detections.size() << "(esm=" << (r1.stats.active_tiles == 0u ? "yes" : "no") << ")"
+            << " f2_blank=" << r2.detections.size()
+            << " f3_reacq=" << r3.detections.size()
+            << " f4_resume=" << r4.detections.size() << "(esm=" << (r4.stats.active_tiles == 0u ? "yes" : "no") << ")";
+        check(ok, oss.str());
+    }
+
+    // 5e. Calibrated Lens Distortion Moving-Tag ESM Tracking (Brown-Conrady & Kannala-Brandt)
+    {
+        const int W = 800, H = 600;
+        const float fx = 460.0f, fy = 460.0f, cx = 400.0f, cy = 300.0f;
+
+        auto run_distorted_sequence = [&](gpu_apriltags::DistortionModel model,
+                                          float k1, float k2, const char* label) {
+            auto distort_pt = [&](float ux, float uy) -> std::array<float, 2> {
+                const float x = (ux - cx) / fx;
+                const float y = (uy - cy) / fy;
+                if (model == gpu_apriltags::DistortionModel::KannalaBrandt) {
+                    const float r = std::hypot(x, y);
+                    if (r < 1e-6f) return {ux, uy};
+                    const float th = std::atan(r);
+                    const float t2 = th * th;
+                    const float thd = th * (1.0f + k1 * t2 + k2 * t2 * t2);
+                    const float s = thd / r;
+                    return {fx * (s * x) + cx, fy * (s * y) + cy};
+                }
+                const float r2 = x * x + y * y;
+                const float K = 1.0f + k1 * r2 + k2 * r2 * r2;
+                return {fx * (x * K) + cx, fy * (y * K) + cy};
+            };
+            auto undistort_pt = [&](float dx, float dy) -> std::array<float, 2> {
+                const float xd = (dx - cx) / fx;
+                const float yd = (dy - cy) / fy;
+                if (model == gpu_apriltags::DistortionModel::KannalaBrandt) {
+                    const float rd = std::hypot(xd, yd);
+                    if (rd < 1e-6f) return {dx, dy};
+                    float th = std::min(rd, 1.45f);
+                    for (int it = 0; it < 8; ++it) {
+                        const float t2 = th * th;
+                        const float f = th * (1.0f + k1 * t2 + k2 * t2 * t2) - rd;
+                        const float df = 1.0f + 3.0f * k1 * t2 + 5.0f * k2 * t2 * t2;
+                        th = std::clamp(th - f / std::max(std::fabs(df), 1e-5f), 0.0f, 1.52f);
+                    }
+                    const float s = std::tan(th) / rd;
+                    return {fx * (xd * s) + cx, fy * (yd * s) + cy};
+                }
+                float x = xd, y = yd;
+                for (int it = 0; it < 8; ++it) {
+                    const float r2 = x * x + y * y;
+                    const float K = 1.0f + k1 * r2 + k2 * r2 * r2;
+                    const float dK = k1 + 2.0f * k2 * r2;
+                    const float fxv = x * K - xd;
+                    const float fyv = y * K - yd;
+                    const float j00 = K + 2.0f * x * x * dK;
+                    const float j01 = 2.0f * x * y * dK;
+                    const float j11 = K + 2.0f * y * y * dK;
+                    const float det = j00 * j11 - j01 * j01;
+                    x -= (j11 * fxv - j01 * fyv) / det;
+                    y -= (-j01 * fxv + j00 * fyv) / det;
+                }
+                return {fx * x + cx, fy * y + cy};
+            };
+
+            gpu_apriltags::DetectorConfig cfg{};
+            cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+            cfg.refine_edges = true;
+            cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+            cfg.roi.temporal_refresh_interval = 20;
+            cfg.shader_dir = shader_dir;
+            cfg.camera.model = model;
+            cfg.camera.fx = fx; cfg.camera.fy = fy;
+            cfg.camera.cx = cx; cfg.camera.cy = cy;
+            cfg.camera.k1 = k1; cfg.camera.k2 = k2;
+
+            gpu_apriltags::GpuAprilTagDetector det(cfg);
+            det.warmup(W, H);
+
+            int tp = 0, gt = 0, fp = 0, esm_frames = 0;
+            double sum_sq_esm = 0.0;
+            int esm_tp = 0;
+
+            for (int f = 0; f < 6; ++f) {
+                bench::TagPlacement p{};
+                p.id = 23;
+                p.cx = 170.0 + 10.0 * f;
+                p.cy = 145.0 + 7.0 * f;
+                p.size_px = 145.0;
+                p.roll_deg = 12.0 + 2.5 * f;
+                p.pitch_deg = 10.0;
+                const auto undist_sc = bench::generate_single_tag_scene(W, H, p, 128.0, 0.0, 0.0, 6100u + f);
+
+                std::vector<uint8_t> dist_img(static_cast<size_t>(W) * H, 128);
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        auto u = undistort_pt(x + 0.5f, y + 0.5f);
+                        const float sx = u[0] - 0.5f, sy = u[1] - 0.5f;
+                        const int x0 = static_cast<int>(std::floor(sx));
+                        const int y0 = static_cast<int>(std::floor(sy));
+                        if (x0 >= 0 && y0 >= 0 && x0 + 1 < W && y0 + 1 < H) {
+                            const float a = sx - x0, b = sy - y0;
+                            const float v00 = undist_sc.image[y0 * W + x0];
+                            const float v10 = undist_sc.image[y0 * W + x0 + 1];
+                            const float v01 = undist_sc.image[(y0 + 1) * W + x0];
+                            const float v11 = undist_sc.image[(y0 + 1) * W + x0 + 1];
+                            const float v = (v00 + a * (v10 - v00)) * (1.0f - b) + (v01 + a * (v11 - v01)) * b;
+                            dist_img[y * W + x] = static_cast<uint8_t>(std::clamp(std::lround(v), 0L, 255L));
+                        }
+                    }
+                }
+
+                bench::TestScene dist_sc = undist_sc;
+                dist_sc.image = dist_img;
+                for (int c = 0; c < 4; ++c) {
+                    auto dp = distort_pt(static_cast<float>(undist_sc.ground_truth[0].corners[c][0]),
+                                         static_cast<float>(undist_sc.ground_truth[0].corners[c][1]));
+                    dist_sc.ground_truth[0].corners[c] = {dp[0], dp[1]};
+                }
+
+                const auto res = det.detect(upload_shared(det, dist_sc.image.data(), W, H));
+                const auto st = bench::evaluate_detections(dist_sc.ground_truth, to_bench_dets(res.detections));
+                tp += st.tp;
+                gt += st.gt_count;
+                fp += st.fp;
+                if (res.stats.active_tiles == 0u && res.stats.final_detections > 0u) {
+                    ++esm_frames;
+                    esm_tp += st.tp;
+                    sum_sq_esm += st.rms_corner_err_px * st.rms_corner_err_px * 4.0 * st.tp;
+                }
+            }
+            const double esm_rms = (esm_tp > 0) ? std::sqrt(sum_sq_esm / (4.0 * esm_tp)) : 999.0;
+            std::ostringstream oss;
+            oss << "DirectEsmTracking distorted sequence (" << label << ") -> TP=" << tp << "/" << gt
+                << " FP=" << fp << " esm_frames=" << esm_frames << "/5"
+                << " esm_rms=" << std::fixed << std::setprecision(4) << esm_rms << "px";
+            check(tp == gt && fp == 0 && esm_frames == 5 && esm_rms < 0.20, oss.str());
+        };
+
+        run_distorted_sequence(gpu_apriltags::DistortionModel::BrownConrady, -0.28f, 0.08f, "Brown-Conrady");
+        run_distorted_sequence(gpu_apriltags::DistortionModel::KannalaBrandt, -0.05f, 0.01f, "Kannala-Brandt");
+    }
+
+    // 5f. Reversed-border family (tagStandard41h12) ESM tracking
+    {
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::TagStandard41h12};
+        cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+        cfg.roi.temporal_refresh_interval = 20;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        det.warmup(640, 480);
+
+        int tp = 0, gt = 0, fp = 0, esm_frames = 0;
+        double sum_sq = 0.0;
+        for (int f = 0; f < 6; ++f) {
+            bench::TagPlacement p{};
+            p.id = 123;
+            p.cx = 280.0 + 6.5 * f;
+            p.cy = 220.0 + 4.0 * f;
+            p.size_px = 110.0;
+            p.roll_deg = 25.0 + 3.0 * f;
+            p.pitch_deg = 12.0;
+            const auto sc = bench::generate_family_tag_scene("tagStandard41h12", 640, 480, p, 128.0, 2.0, 0.0, 7100u + f);
+            const auto res = det.detect(upload_shared(det, sc.image.data(), 640, 480));
+            const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(res.detections));
+            tp += st.tp;
+            gt += st.gt_count;
+            fp += st.fp;
+            sum_sq += st.rms_corner_err_px * st.rms_corner_err_px * 4.0 * st.tp;
+            if (res.stats.active_tiles == 0u && res.stats.final_detections > 0u) ++esm_frames;
+        }
+        const double rms = (tp > 0) ? std::sqrt(sum_sq / (4.0 * tp)) : 999.0;
+        std::ostringstream oss;
+        oss << "DirectEsmTracking reversed-border tagStandard41h12 -> TP=" << tp << "/" << gt
+            << " FP=" << fp << " esm_frames=" << esm_frames << "/5"
+            << " rms=" << std::fixed << std::setprecision(4) << rms << "px";
+        check(tp == gt && fp == 0 && esm_frames == 5 && rms < 0.06, oss.str());
+    }
+}
+
+void test_sparse_megakernel(const std::string& shader_dir) {
+    std::cout << "\n--- Test 7: Phase 3B SparseMegakernel (16 Scenes, Multi-Family, Odd Dims, Async, Distortion, Cov) ---\n";
+    const auto suite = bench::generate_standard_suite();
+
+    // 7a. All 16 standard scenes at min_tag_px=22 and min_tag_px=16
+    for (uint32_t min_px : {22u, 16u}) {
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+        cfg.min_tag_px = min_px;
+        cfg.refine_edges = true;
+        cfg.max_hamming = 2;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        for (const auto& sc : suite) {
+            auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+            const auto res = det.detect(sb);
+            const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(res.detections));
+
+            std::ostringstream oss;
+            oss << "Sparse(min" << min_px << ") " << sc.name
+                << " | TP=" << st.tp << "/" << st.gt_count
+                << " FP=" << st.fp
+                << " rms=" << std::fixed << std::setprecision(3) << st.rms_corner_err_px << "px"
+                << " crops=" << res.stats.candidate_quads
+                << " ovfl=0x" << std::hex << res.stats.overflow_flags << std::dec;
+
+            const bool no_ovfl = (res.stats.overflow_flags == 0);
+            bool ok = false;
+            if (sc.type == bench::SceneType::Sparse) {
+                ok = no_ovfl && st.tp == st.gt_count && st.fp == 0 &&
+                     st.corner_order_mismatches == 0 && st.rms_corner_err_px < 0.25;
+            } else if (sc.type == bench::SceneType::Dense) {
+                ok = no_ovfl && st.tp == st.gt_count && st.fp == 0 &&
+                     st.corner_order_mismatches == 0 && st.rms_corner_err_px < 0.25;
+            } else if (sc.type == bench::SceneType::Challenging) {
+                ok = no_ovfl && st.tp == st.gt_count && st.fp == 0 &&
+                     st.corner_order_mismatches == 0 && st.rms_corner_err_px < 0.50;
+            } else {
+                ok = no_ovfl && st.fp == 0 && st.det_count == 0;
+            }
+            if (!ok && (!res.detections.empty() || st.tp < st.gt_count)) {
+                for (const auto& d : res.detections) {
+                    oss << "\n       det id=" << d.id << " h=" << d.hamming
+                        << " margin=" << std::setprecision(1) << d.decision_margin
+                        << " ctr=(" << d.center[0] << "," << d.center[1] << ")";
+                }
+            }
+            check(ok, oss.str());
+        }
+    }
+
+    // 7b. All 4 families individually & combined (including tagStandard41h12 reversed border!)
+    struct FamCase {
+        gpu_apriltags::TagFamilyId fam_id;
+        const char* name;
+        int tag_id;
+    };
+    const FamCase cases[4] = {
+        {gpu_apriltags::TagFamilyId::Tag36h11, "tag36h11", 42},
+        {gpu_apriltags::TagFamilyId::Tag25h9, "tag25h9", 12},
+        {gpu_apriltags::TagFamilyId::Tag16h5, "tag16h5", 7},
+        {gpu_apriltags::TagFamilyId::TagStandard41h12, "tagStandard41h12", 123},
+    };
+    for (const auto& c : cases) {
+        bench::TagPlacement p{};
+        p.id = c.tag_id;
+        p.cx = 320.25;
+        p.cy = 240.75;
+        p.size_px = 110.0;
+        p.roll_deg = 33.0;
+        p.pitch_deg = 14.0;
+        p.yaw_deg = -16.0;
+        const auto sc = bench::generate_family_tag_scene(c.name, 640, 480, p);
+
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {c.fam_id};
+        cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+        cfg.min_tag_px = 22;
+        cfg.refine_edges = true;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+        const auto res = det.detect(sb);
+        const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(res.detections));
+        const bool fam_match = (!res.detections.empty() && res.detections[0].family == c.fam_id);
+
+        std::ostringstream oss;
+        oss << "Sparse single-family " << c.name << " id=" << c.tag_id
+            << " -> TP=" << st.tp << "/" << st.gt_count << " FP=" << st.fp
+            << " fam_ok=" << (fam_match ? "yes" : "no")
+            << " rms=" << std::fixed << std::setprecision(3) << st.rms_corner_err_px << "px";
+        check(st.tp == 1 && st.fp == 0 && fam_match &&
+              st.corner_order_mismatches == 0 && st.rms_corner_err_px < 0.25, oss.str());
+    }
+
+    {
+        gpu_apriltags::DetectorConfig multi_cfg{};
+        multi_cfg.families = {
+            gpu_apriltags::TagFamilyId::Tag36h11,
+            gpu_apriltags::TagFamilyId::Tag25h9,
+            gpu_apriltags::TagFamilyId::Tag16h5,
+            gpu_apriltags::TagFamilyId::TagStandard41h12,
+        };
+        multi_cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+        multi_cfg.min_tag_px = 22;
+        multi_cfg.refine_edges = true;
+        multi_cfg.shader_dir = shader_dir;
+        gpu_apriltags::GpuAprilTagDetector multi_det(multi_cfg);
+
+        for (const auto& c : cases) {
+            bench::TagPlacement p{};
+            p.id = c.tag_id;
+            p.cx = 320.0;
+            p.cy = 240.0;
+            p.size_px = 110.0;
+            p.roll_deg = 120.0;
+            const auto sc = bench::generate_family_tag_scene(c.name, 640, 480, p);
+            auto sb = upload_shared(multi_det, sc.image.data(), sc.width, sc.height);
+            const auto res = multi_det.detect(sb);
+            bool found_exact = false;
+            for (const auto& d : res.detections) {
+                if (d.family == c.fam_id && d.id == c.tag_id) found_exact = true;
+            }
+            std::ostringstream oss;
+            oss << "Sparse multi-family on " << c.name << " id=" << c.tag_id
+                << " -> found=" << (found_exact ? "yes" : "no")
+                << " total_dets=" << res.detections.size();
+            check(found_exact, oss.str());
+        }
+    }
+
+    // 7c. Blank, uniform random noise, odd dims (643x481, 1277x719), ImageView vs Shared vs Async
+    {
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+        cfg.min_tag_px = 22;
+        cfg.refine_edges = true;
+        cfg.inflight_frames = 2;
+        cfg.shader_dir = shader_dir;
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+
+        std::vector<uint8_t> blank(1280u * 720u, 128);
+        const auto r_blank = det.detect(gpu_apriltags::ImageView{blank.data(), 1280, 720, 1280});
+        check(r_blank.detections.empty() && r_blank.stats.overflow_flags == 0,
+              "Sparse blank 1280x720 -> 0 dets");
+
+        std::vector<uint8_t> noise(1280u * 720u);
+        std::mt19937 rng(2025);
+        std::uniform_int_distribution<int> dist(0, 255);
+        for (auto& px : noise) px = static_cast<uint8_t>(dist(rng));
+        const auto r_noise = det.detect(gpu_apriltags::ImageView{noise.data(), 1280, 720, 1280});
+        check(r_noise.detections.empty(), "Sparse 100% random noise 1280x720 -> 0 dets");
+
+        for (const auto& dim : std::vector<std::pair<int, int>>{{643, 481}, {1277, 719}}) {
+            bench::TagPlacement p{};
+            p.id = 88;
+            p.cx = dim.first * 0.52;
+            p.cy = dim.second * 0.48;
+            p.size_px = 96.0;
+            p.roll_deg = 22.0;
+            p.pitch_deg = 15.0;
+            p.yaw_deg = -10.0;
+            const auto sc = bench::generate_single_tag_scene(dim.first, dim.second, p, 110.0, 2.5, 0.0, 777);
+            auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+            const auto res = det.detect(sb);
+            const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(res.detections));
+            std::ostringstream oss;
+            oss << "Sparse odd dims " << dim.first << "x" << dim.second
+                << " -> TP=" << st.tp << "/" << st.gt_count << " FP=" << st.fp
+                << " rms=" << std::fixed << std::setprecision(3) << st.rms_corner_err_px << "px";
+            check(st.tp == 1 && st.fp == 0 && st.rms_corner_err_px < 0.25, oss.str());
+        }
+
+        const auto sc = bench::generate_benchmark_scene({1280, 720, bench::SceneType::Sparse, 4242});
+        gpu_apriltags::ImageView hv{sc.image.data(), 1280, 720, 1280};
+        auto sb = upload_shared(det, sc.image.data(), 1280, 720);
+        const auto r_view = det.detect(hv);
+        const auto r_shared = det.detect(sb);
+        auto t1 = det.detect_async(sb);
+        auto t2 = det.detect_async(sb);
+        const auto r_a1 = t1.wait();
+        const auto r_a2 = t2.wait();
+
+        const auto dv = to_bench_dets(r_view.detections);
+        const auto ds = to_bench_dets(r_shared.detections);
+        const auto da1 = to_bench_dets(r_a1.detections);
+        const auto da2 = to_bench_dets(r_a2.detections);
+        int m1 = 0, m2 = 0, m3 = 0;
+        const double d_vs = rms_corner_diff_vs_cpu(dv, ds, m1);
+        const double d_sa1 = rms_corner_diff_vs_cpu(ds, da1, m2);
+        const double d_sa2 = rms_corner_diff_vs_cpu(ds, da2, m3);
+        check(dv.size() == sc.ground_truth.size() && ds.size() == dv.size() &&
+              da1.size() == dv.size() && da2.size() == dv.size() &&
+              m1 == static_cast<int>(dv.size()) && m2 == static_cast<int>(dv.size()) &&
+              m3 == static_cast<int>(dv.size()) && d_vs < 1e-3 && d_sa1 < 1e-3 && d_sa2 < 1e-3,
+              "Sparse ImageView vs SharedImageBuffer vs 2-in-flight detect_async parity");
+    }
+
+    // 7d. Brown-Conrady distorted tag + SPD corner_cov
+    {
+        const int W = 640, H = 480;
+        const float fx = 360.0f, fy = 360.0f, cx = 320.0f, cy = 240.0f;
+        const float k1 = -0.32f, k2 = 0.10f;
+
+        bench::TagPlacement p{};
+        p.id = 19;
+        p.cx = 175.0;
+        p.cy = 135.0;
+        p.size_px = 115.0;
+        p.roll_deg = 12.0;
+        const auto undist_sc = bench::generate_single_tag_scene(W, H, p, 128.0, 0.0, 0.0, 999);
+
+        auto distort_pt = [&](float ux, float uy) -> std::array<float, 2> {
+            float x = (ux - cx) / fx;
+            float y = (uy - cy) / fy;
+            float r2 = x * x + y * y;
+            float K = 1.0f + k1 * r2 + k2 * r2 * r2;
+            return {fx * (x * K) + cx, fy * (y * K) + cy};
+        };
+        auto undistort_pt = [&](float dx, float dy) -> std::array<float, 2> {
+            float xd = (dx - cx) / fx;
+            float yd = (dy - cy) / fy;
+            float x = xd, y = yd;
+            for (int it = 0; it < 12; ++it) {
+                float r2 = x * x + y * y;
+                float K = 1.0f + k1 * r2 + k2 * r2 * r2;
+                float dK = k1 + 2.0f * k2 * r2;
+                float fxv = x * K - xd;
+                float fyv = y * K - yd;
+                float j00 = K + 2.0f * x * x * dK;
+                float j01 = 2.0f * x * y * dK;
+                float j11 = K + 2.0f * y * y * dK;
+                float det = j00 * j11 - j01 * j01;
+                x -= (j11 * fxv - j01 * fyv) / det;
+                y -= (-j01 * fxv + j00 * fyv) / det;
+            }
+            return {fx * x + cx, fy * y + cy};
+        };
+
+        std::vector<uint8_t> dist_img(static_cast<size_t>(W) * H, 128);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                auto u = undistort_pt(x + 0.5f, y + 0.5f);
+                float sx = u[0] - 0.5f;
+                float sy = u[1] - 0.5f;
+                int x0 = static_cast<int>(std::floor(sx));
+                int y0 = static_cast<int>(std::floor(sy));
+                if (x0 >= 0 && y0 >= 0 && x0 + 1 < W && y0 + 1 < H) {
+                    float a = sx - x0, b = sy - y0;
+                    float v00 = undist_sc.image[y0 * W + x0];
+                    float v10 = undist_sc.image[y0 * W + x0 + 1];
+                    float v01 = undist_sc.image[(y0 + 1) * W + x0];
+                    float v11 = undist_sc.image[(y0 + 1) * W + x0 + 1];
+                    float v = (v00 + a * (v10 - v00)) * (1.0f - b) + (v01 + a * (v11 - v01)) * b;
+                    dist_img[y * W + x] = static_cast<uint8_t>(std::clamp(std::lround(v), 0L, 255L));
+                }
+            }
+        }
+        bench::TestScene dist_sc = undist_sc;
+        dist_sc.image = dist_img;
+        for (int c = 0; c < 4; ++c) {
+            auto dp = distort_pt(static_cast<float>(undist_sc.ground_truth[0].corners[c][0]),
+                                 static_cast<float>(undist_sc.ground_truth[0].corners[c][1]));
+            dist_sc.ground_truth[0].corners[c] = {dp[0], dp[1]};
+        }
+
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+        cfg.min_tag_px = 22;
+        cfg.refine_edges = true;
+        cfg.shader_dir = shader_dir;
+        cfg.camera.model = gpu_apriltags::DistortionModel::BrownConrady;
+        cfg.camera.fx = fx;
+        cfg.camera.fy = fy;
+        cfg.camera.cx = cx;
+        cfg.camera.cy = cy;
+        cfg.camera.k1 = k1;
+        cfg.camera.k2 = k2;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        auto sb = upload_shared(det, dist_sc.image.data(), W, H);
+        const auto res = det.detect(sb);
+        const auto st = bench::evaluate_detections(dist_sc.ground_truth, to_bench_dets(res.detections));
+        bool cov_spd = (!res.detections.empty() && res.detections[0].has_corner_cov);
+        if (cov_spd) {
+            for (int c = 0; c < 4; ++c) {
+                const float sxx = res.detections[0].corner_cov[c][0];
+                const float sxy = res.detections[0].corner_cov[c][1];
+                const float syy = res.detections[0].corner_cov[c][2];
+                if (!std::isfinite(sxx) || !std::isfinite(sxy) || !std::isfinite(syy) ||
+                    sxx <= 0.0f || syy <= 0.0f || (sxx * syy - sxy * sxy) <= 0.0f) {
+                    cov_spd = false;
+                }
+            }
+        }
+        std::ostringstream oss;
+        oss << "Sparse Brown-Conrady distortion + SPD corner_cov -> TP=" << st.tp << "/" << st.gt_count
+            << " FP=" << st.fp << " rms=" << std::fixed << std::setprecision(3) << st.rms_corner_err_px
+            << "px cov_spd=" << (cov_spd ? "yes" : "no");
+        check(st.tp == 1 && st.fp == 0 && st.rms_corner_err_px < 0.35 && cov_spd, oss.str());
+    }
+}
+
+void test_phase3_composability(const std::string& shader_dir) {
+    std::cout << "\n--- Test 8: Phase 3A+3B+3C Full Composability (Sparse + Photometric, Sparse + ESM, Sparse + Batch) ---\n";
+
+    // 8a. SparseMegakernel + Stage 6.5 Photometric Interior-Edge Refinement (same CB)
+    {
+        const auto sc = bench::generate_benchmark_scene({1280, 720, bench::SceneType::Dense, 8801});
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+        cfg.min_tag_px = 22;
+        cfg.refine_edges = true;
+        cfg.refine_photometric_interior = true;
+        cfg.photometric_max_iters = 5;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+        const auto res = det.detect(sb);
+        const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(res.detections));
+        bool all_cov_spd = (!res.detections.empty());
+        for (const auto& d : res.detections) {
+            if (!d.has_corner_cov) {
+                all_cov_spd = false;
+                break;
+            }
+            for (int c = 0; c < 4; ++c) {
+                const float det_c = d.corner_cov[c][0] * d.corner_cov[c][2] -
+                                    d.corner_cov[c][1] * d.corner_cov[c][1];
+                if (!(d.corner_cov[c][0] > 0.0f && d.corner_cov[c][2] > 0.0f && det_c > 0.0f)) {
+                    all_cov_spd = false;
+                }
+            }
+        }
+        std::ostringstream oss;
+        oss << "SparseMegakernel + Stage 6.5 Photometric (720p dense) -> TP=" << st.tp << "/" << st.gt_count
+            << " FP=" << st.fp << " rms=" << std::fixed << std::setprecision(4) << st.rms_corner_err_px
+            << "px cov_spd=" << (all_cov_spd ? "yes" : "no");
+        check(st.tp == st.gt_count && st.fp == 0 && st.rms_corner_err_px < 0.08 && all_cov_spd, oss.str());
+    }
+
+    // 8b. SparseMegakernel + DirectEsmTracking (fast Sparse keyframes + 1-kernel ESM inter-frames + track-loss recovery)
+    {
+        const auto stream = bench::generate_temporal_stream(1280, 720, 15, 8802);
+        gpu_apriltags::DetectorConfig cfg{};
+        cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+        cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+        cfg.min_tag_px = 22;
+        cfg.refine_edges = true;
+        cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+        cfg.roi.temporal_refresh_interval = 10;
+        cfg.shader_dir = shader_dir;
+
+        gpu_apriltags::GpuAprilTagDetector det(cfg);
+        det.warmup(1280, 720);
+
+        int tp = 0, gt = 0, fp = 0, esm_frames = 0;
+        double sum_sq = 0.0;
+        for (size_t f = 0; f < stream.size(); ++f) {
+            const auto& sc = stream[f];
+            const auto res = det.detect(upload_shared(det, sc.image.data(), sc.width, sc.height));
+            const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(res.detections));
+            tp += st.tp;
+            gt += st.gt_count;
+            fp += st.fp;
+            sum_sq += st.rms_corner_err_px * st.rms_corner_err_px * 4.0 * st.tp;
+            if (res.stats.candidate_quads == 0u && res.stats.final_detections > 0u) ++esm_frames;
+        }
+        // Blank frame + reacquire via SparseMegakernel
+        std::vector<uint8_t> blank(1280u * 720u, 128);
+        const auto r_blank = det.detect(upload_shared(det, blank.data(), 1280, 720));
+        const auto r_reacq = det.detect(upload_shared(det, stream[0].image.data(), 1280, 720));
+        const auto st_reacq = bench::evaluate_detections(stream[0].ground_truth, to_bench_dets(r_reacq.detections));
+        const double rms = (tp > 0) ? std::sqrt(sum_sq / (4.0 * tp)) : 999.0;
+
+        std::ostringstream oss;
+        oss << "SparseMegakernel + DirectEsmTracking (15f + blank/reacq) -> TP=" << tp << "/" << gt
+            << " FP=" << fp << " rms=" << std::fixed << std::setprecision(4) << rms
+            << "px esm_frames=" << esm_frames << "/15 blank=" << r_blank.detections.size()
+            << " reacq=" << st_reacq.tp << "/" << st_reacq.gt_count;
+        check(tp == gt && fp == 0 && rms < 0.06 && esm_frames >= 12 &&
+              r_blank.detections.empty() && st_reacq.tp == st_reacq.gt_count && st_reacq.fp == 0,
+              oss.str());
+    }
+
+    // 8c. SparseMegakernel + Single-CB detect_batch() (4 heterogeneous views, photo=off & photo=on)
+    {
+        const auto sc0 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Sparse, 8810});
+        const auto sc1 = bench::generate_benchmark_scene({1280, 720, bench::SceneType::Dense, 8811});
+        const auto sc2 = bench::generate_benchmark_scene({1920, 1080, bench::SceneType::Sparse, 8812});
+        const auto sc3 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Empty, 8813});
+        const std::vector<const bench::TestScene*> scs = {&sc0, &sc1, &sc2, &sc3};
+
+        for (bool use_photo : {false, true}) {
+            gpu_apriltags::DetectorConfig cfg{};
+            cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+            cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+            cfg.min_tag_px = 22;
+            cfg.inflight_frames = 2;
+            cfg.refine_photometric_interior = use_photo;
+            cfg.shader_dir = shader_dir;
+
+            gpu_apriltags::GpuAprilTagDetector det(cfg);
+            std::vector<gpu_apriltags::SharedImageBuffer> sbs;
+            std::vector<const gpu_apriltags::SharedImageBuffer*> ptrs;
+            std::vector<gpu_apriltags::DetectionResult> ref_single;
+            for (const auto* sc : scs) {
+                sbs.push_back(upload_shared(det, sc->image.data(), sc->width, sc->height));
+                ref_single.push_back(det.detect(sbs.back()));
+            }
+            for (auto& sb : sbs) ptrs.push_back(&sb);
+
+            const auto batch_res = det.detect_batch(ptrs);
+            bool ok = (batch_res.size() == scs.size());
+            double max_diff = 0.0;
+            for (size_t i = 0; i < scs.size() && ok; ++i) {
+                const auto da = to_bench_dets(ref_single[i].detections);
+                const auto db = to_bench_dets(batch_res[i].detections);
+                if (da.size() != db.size()) {
+                    ok = false;
+                    break;
+                }
+                if (!da.empty()) {
+                    int matched = 0;
+                    const double d = rms_corner_diff_vs_cpu(da, db, matched);
+                    if (matched != static_cast<int>(da.size())) ok = false;
+                    max_diff = std::max(max_diff, d);
+                }
+            }
+            std::ostringstream oss;
+            oss << "SparseMegakernel + detect_batch 4-view parity (photo=" << (use_photo ? "on" : "off")
+                << ") -> max_diff=" << std::fixed << std::setprecision(6) << max_diff << "px";
+            check(ok && max_diff < 1e-4, oss.str());
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -750,6 +1859,10 @@ int main(int argc, char** argv) {
     test_multi_family_gpu(shader_dir);
     test_edge_cases(shader_dir);
     test_phase1_precision_and_hygiene(shader_dir);
+    test_phase3c_photometric_and_batch(shader_dir);
+    test_phase3a_direct_esm_tracker(shader_dir);
+    test_sparse_megakernel(shader_dir);
+    test_phase3_composability(shader_dir);
 
     if (g_failures > 0) {
         std::cerr << "\nGPU TEST SUITE FAILED with " << g_failures << " failure(s).\n";

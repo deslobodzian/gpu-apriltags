@@ -17,6 +17,14 @@ enum class TagFamilyId : uint32_t {
   Custom = 100,
 };
 
+// Detection pipeline execution mode.
+enum class PipelineMode : uint32_t {
+  // Full-frame AprilTag 3 pipeline (Stages 0-7). Default for 100% compatibility.
+  DenseAprilTag3 = 0,
+  // Sparse multi-scale pyramid proposal + 32 KB SRAM crop refinement/decode megakernel.
+  SparseMegakernel = 1,
+};
+
 // Feasible-region / ROI preprocessing mode.
 enum class RoiMode : uint32_t {
   // Process all tiles (no tile pruning; useful for baseline A/B benchmarking).
@@ -27,6 +35,9 @@ enum class RoiMode : uint32_t {
   TemporalTracking = 2,
   // Restrict detection to caller-supplied RoiRect regions.
   ExternalMask = 3,
+  // 1-kernel GPU Direct ESM homography video tracker with periodic keyframe refresh
+  // and automatic full-detection fallback on track loss.
+  DirectEsmTracking = 4,
 };
 
 // Configuration for Stage 0 (GPU feasible-region / ROI tile prefilter).
@@ -55,6 +66,15 @@ struct RoiConfig {
 
   // TemporalTracking: extra tile margin dilated around previous detections.
   uint32_t temporal_margin_tiles = 2;
+
+  // DirectEsmTracking: maximum Gauss-Newton / ESM iterations per inter-frame.
+  uint32_t esm_max_iters = 6;
+
+  // DirectEsmTracking: minimum photometric correlation (NCC) to accept a tracked tag.
+  float esm_min_ncc = 0.65f;
+
+  // DirectEsmTracking: maximum per-corner shift (pixels) from predicted pose before track loss.
+  float esm_max_corner_shift_px = 40.0f;
 };
 
 // Axis-aligned region of interest in full-resolution image coordinates (pixels).
@@ -123,6 +143,15 @@ struct DetectorConfig {
   // Subpixel gradient-based edge refinement on the full-resolution image.
   bool refine_edges = true;
 
+  // Stage 6.5: Single-CB direct interior-edge photometric refinement on surviving detections.
+  // Jointly aligns the tag's known binary pattern (outer border + interior bit edges)
+  // directly against full-res grayscale intensities through the exact forward lens
+  // distortion model, outputting refined corners, homography, and Fisher corner_cov.
+  bool refine_photometric_interior = false;
+
+  // Maximum Levenberg-Marquardt / ESM iterations for Stage 6.5 photometric refinement.
+  uint32_t photometric_max_iters = 5;
+
   // Unsharp-mask sharpening weight during bit decoding (AprilTag 3 default 0.25).
   float decode_sharpening = 0.25f;
 
@@ -168,6 +197,12 @@ struct DetectorConfig {
 
   // Stage 0 feasible-region / ROI preprocessing settings.
   RoiConfig roi{};
+
+  // Detection pipeline mode (default DenseAprilTag3 preserves existing behavior).
+  PipelineMode pipeline_mode = PipelineMode::DenseAprilTag3;
+
+  // Minimum expected tag side length in pixels for SparseMegakernel stride selection.
+  uint32_t min_tag_px = 22;
 
   // Enable per-stage GPU timing telemetry (FrameStats::timings). Each stage is
   // submitted as its own command buffer and waited on, so per-frame latency is
@@ -219,6 +254,7 @@ struct StageTimings {
   double quad_fit_ms = 0.0;
   double refine_edges_ms = 0.0;
   double decode_and_nms_ms = 0.0;
+  double photometric_refine_ms = 0.0;
 };
 
 // Per-frame GPU counters and diagnostics.

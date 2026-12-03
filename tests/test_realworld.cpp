@@ -748,6 +748,273 @@ void run_gpu_detector_stress_suite() {
           "Multi-camera rig E2E localization: " + rig.name, poss.str());
   }
 #endif
+
+  // ==========================================================================
+  // [11] Phase 3C: Stage 6.5 Photometric Interior-Edge Refinement & Single-CB
+  //      Multi-Camera Batch (`detect_batch`) Verification
+  // ==========================================================================
+  std::cout << "\n[11] Phase 3C: Stage 6.5 Photometric Refinement & Single-CB detect_batch\n";
+  auto eval_scene = [&](const realworld::RealWorldScene& sc, bool photo,
+                        int& out_tp, double& out_rms, bool& out_all_cov_spd,
+                        double* out_pose_t_cm = nullptr, double* out_pose_r_deg = nullptr,
+                        int* out_pose_flips = nullptr) {
+    gpu_apriltags::DetectorConfig cfg;
+    cfg.families = {
+        gpu_apriltags::TagFamilyId::Tag36h11,
+        gpu_apriltags::TagFamilyId::Tag25h9,
+        gpu_apriltags::TagFamilyId::TagStandard41h12,
+    };
+    cfg.quad_decimate = 1.0f;
+    cfg.max_hamming = 2;
+    cfg.allow_contiguous_3bit = true;
+    cfg.refine_photometric_interior = photo;
+    cfg.camera = to_detector_intrinsics(sc.camera);
+    gpu_apriltags::GpuAprilTagDetector det(cfg);
+    auto res = det.detect({sc.image.data(),
+                           static_cast<uint32_t>(sc.camera.width),
+                           static_cast<uint32_t>(sc.camera.height),
+                           static_cast<uint32_t>(sc.camera.width)});
+    out_tp = 0;
+    out_all_cov_spd = true;
+    double sq = 0.0;
+    std::vector<bool> used(res.detections.size(), false);
+    std::vector<std::pair<size_t, size_t>> matched;
+    for (size_t gi = 0; gi < sc.ground_truth.size(); ++gi) {
+      const auto& gt = sc.ground_truth[gi];
+      int best_i = -1;
+      double best_d = std::max(12.0, 0.40 * gt.apparent_size_px);
+      for (size_t i = 0; i < res.detections.size(); ++i) {
+        if (used[i]) continue;
+        if (res.detections[i].id != gt.id) continue;
+        if (static_cast<uint32_t>(res.detections[i].family) != static_cast<uint32_t>(gt.family)) continue;
+        const double cd = std::hypot(res.detections[i].center[0] - gt.distorted_center[0],
+                                     res.detections[i].center[1] - gt.distorted_center[1]);
+        if (cd < best_d) { best_d = cd; best_i = static_cast<int>(i); }
+      }
+      if (best_i >= 0) {
+        used[static_cast<size_t>(best_i)] = true;
+        ++out_tp;
+        matched.push_back({gi, static_cast<size_t>(best_i)});
+        const auto& d = res.detections[static_cast<size_t>(best_i)];
+        if (!d.has_corner_cov) {
+          out_all_cov_spd = false;
+        } else {
+          for (int k = 0; k < 4; ++k) {
+            const auto& c = d.corner_cov[static_cast<size_t>(k)];
+            if (!(c[0] > 0.0f && c[2] > 0.0f && (c[0] * c[2] - c[1] * c[1]) > 0.0f)) {
+              out_all_cov_spd = false;
+            }
+          }
+        }
+        for (int c = 0; c < 4; ++c) {
+          const double dx = d.corners[static_cast<size_t>(c)][0] - gt.distorted_corners[static_cast<size_t>(c)][0];
+          const double dy = d.corners[static_cast<size_t>(c)][1] - gt.distorted_corners[static_cast<size_t>(c)][1];
+          sq += dx * dx + dy * dy;
+        }
+      }
+    }
+    out_rms = (out_tp > 0) ? std::sqrt(sq / (4.0 * out_tp)) : 0.0;
+#ifdef REALWORLD_WITH_POSE
+    if (out_pose_t_cm && out_pose_r_deg && out_pose_flips && !matched.empty()) {
+      const auto cm = to_pose_camera_model(sc.camera);
+      double sq_t = 0.0, sq_r = 0.0;
+      int flips = 0, cnt = 0;
+      for (const auto& [gi, di] : matched) {
+        const auto& gt = sc.ground_truth[gi];
+        const auto obs = gpu_apriltags::TagObservation::from_detection(res.detections[di], gt.tag_size_m, 0.5);
+        const auto pose = gpu_apriltags::solve_single_tag(obs, cm);
+        if (!pose.valid) continue;
+        const auto T_gt = to_pose_se3(gt.T_cam_tag);
+        const double t_cm = gpu_apriltags::vec3_norm(gpu_apriltags::vec3_sub(pose.pose.t, T_gt.t)) * 100.0;
+        const double r_deg = gpu_apriltags::vec3_norm(
+            gpu_apriltags::log_so3(gpu_apriltags::mat3_mul(gpu_apriltags::mat3_transpose(T_gt.R), pose.pose.R))) *
+            realworld::kRadToDeg;
+        if (r_deg > 25.0) ++flips;
+        sq_t += t_cm * t_cm;
+        sq_r += r_deg * r_deg;
+        ++cnt;
+      }
+      *out_pose_t_cm = (cnt > 0) ? std::sqrt(sq_t / cnt) : 0.0;
+      *out_pose_r_deg = (cnt > 0) ? std::sqrt(sq_r / cnt) : 0.0;
+      *out_pose_flips = flips;
+    }
+#else
+    (void)out_pose_t_cm; (void)out_pose_r_deg; (void)out_pose_flips;
+#endif
+  };
+
+  auto find_scene = [&](const std::string& name) -> const realworld::RealWorldScene* {
+    for (const auto& sc : scenes) {
+      if (sc.name == name) return &sc;
+    }
+    return nullptr;
+  };
+
+  // 11a. Kannala-Brandt 150 deg fisheye dramatic RMS reduction
+  for (const std::string& kb_name : {"distort_kb150_fisheye_tag36h11", "distort_kb150_1080p_edges"}) {
+    if (const auto* sc = find_scene(kb_name)) {
+      int tp0 = 0, tp1 = 0;
+      double rms0 = 0.0, rms1 = 0.0;
+      bool cov0 = false, cov1 = false;
+      eval_scene(*sc, false, tp0, rms0, cov0);
+      eval_scene(*sc, true, tp1, rms1, cov1);
+      std::ostringstream oss;
+      oss << "TP=" << tp1 << "/" << sc->ground_truth.size()
+          << ", Stage5=" << std::fixed << std::setprecision(3) << rms0
+          << "px -> Stage6.5=" << rms1 << "px (" << std::setprecision(1) << (rms0 / std::max(rms1, 1e-6))
+          << "x), cov_spd=" << (cov1 ? "yes" : "no");
+      check(tp1 == static_cast<int>(sc->ground_truth.size()) && rms1 < 0.15 && rms1 < rms0 * 0.25 && cov1,
+            "Stage 6.5 Kannala-Brandt 150 deg fisheye: " + kb_name, oss.str());
+    }
+  }
+
+  // 11b. Brown-Conrady 120 deg wide-angle improvement
+  if (const auto* sc = find_scene("distort_bc120_corners_tag36h11")) {
+    int tp0 = 0, tp1 = 0;
+    double rms0 = 0.0, rms1 = 0.0;
+    bool cov0 = false, cov1 = false;
+    eval_scene(*sc, false, tp0, rms0, cov0);
+    eval_scene(*sc, true, tp1, rms1, cov1);
+    std::ostringstream oss;
+    oss << "Stage5=" << std::fixed << std::setprecision(3) << rms0
+        << "px -> Stage6.5=" << rms1 << "px, cov_spd=" << (cov1 ? "yes" : "no");
+    check(tp1 == static_cast<int>(sc->ground_truth.size()) && rms1 < rms0 && rms1 < 0.06 && cov1,
+          "Stage 6.5 Brown-Conrady 120 deg improvement", oss.str());
+  }
+
+  // 11c. 10% edge occlusion & 14 px motion blur dramatic improvement
+  if (const auto* sc = find_scene("occlude_10pct_edge_and_2bit")) {
+    int tp0 = 0, tp1 = 0;
+    double rms0 = 0.0, rms1 = 0.0;
+    bool cov0 = false, cov1 = false;
+    eval_scene(*sc, false, tp0, rms0, cov0);
+    eval_scene(*sc, true, tp1, rms1, cov1);
+    std::ostringstream oss;
+    oss << "Stage5=" << std::fixed << std::setprecision(3) << rms0
+        << "px -> Stage6.5=" << rms1 << "px (" << std::setprecision(1) << (rms0 / std::max(rms1, 1e-6)) << "x)";
+    check(tp1 == 2 && rms1 < 0.10 && rms1 < rms0 * 0.20,
+          "Stage 6.5 partial occlusion recovery (occlude_10pct_edge_and_2bit)", oss.str());
+  }
+  if (const auto* sc = find_scene("motion_blur_14px")) {
+    int tp0 = 0, tp1 = 0;
+    double rms0 = 0.0, rms1 = 0.0;
+    bool cov0 = false, cov1 = false;
+    eval_scene(*sc, false, tp0, rms0, cov0);
+    eval_scene(*sc, true, tp1, rms1, cov1);
+    std::ostringstream oss;
+    oss << "TP=" << tp1 << "/" << sc->ground_truth.size()
+        << ", Stage5=" << std::fixed << std::setprecision(3) << rms0
+        << "px -> Stage6.5=" << rms1 << "px";
+    check(tp1 >= tp0 && rms1 < rms0 * 0.65,
+          "Stage 6.5 heavy motion blur improvement (motion_blur_14px)", oss.str());
+  }
+
+  // 11d. 65 deg oblique tilt & small/distant 1-8 m pose accuracy
+  if (const auto* sc = find_scene("frc_1080p_tilt_0to65deg")) {
+    int tp0 = 0, tp1 = 0;
+    double rms0 = 0.0, rms1 = 0.0;
+    bool cov0 = false, cov1 = false;
+    eval_scene(*sc, false, tp0, rms0, cov0);
+    eval_scene(*sc, true, tp1, rms1, cov1);
+    std::ostringstream oss;
+    oss << "TP=" << tp1 << "/" << sc->ground_truth.size()
+        << ", Stage5=" << std::fixed << std::setprecision(3) << rms0
+        << "px -> Stage6.5=" << rms1 << "px";
+    check(tp1 == static_cast<int>(sc->ground_truth.size()) && rms1 <= rms0 + 0.01 && rms1 < 0.10,
+          "Stage 6.5 65 deg oblique tilt accuracy", oss.str());
+  }
+  if (const auto* sc = find_scene("frc_720p_small_12to24px")) {
+    int tp0 = 0, tp1 = 0, fl0 = 0, fl1 = 0;
+    double rms0 = 0.0, rms1 = 0.0, pt0 = 0.0, pr0 = 0.0, pt1 = 0.0, pr1 = 0.0;
+    bool cov0 = false, cov1 = false;
+    eval_scene(*sc, false, tp0, rms0, cov0, &pt0, &pr0, &fl0);
+    eval_scene(*sc, true, tp1, rms1, cov1, &pt1, &pr1, &fl1);
+    std::ostringstream oss;
+    oss << "Stage5=" << std::fixed << std::setprecision(3) << rms0 << "px (flips=" << fl0 << ", t="
+        << std::setprecision(2) << pt0 << "cm) -> Stage6.5=" << std::setprecision(3) << rms1
+        << "px (flips=" << fl1 << ", t=" << std::setprecision(2) << pt1 << "cm)";
+    check(tp1 == static_cast<int>(sc->ground_truth.size()) && rms1 < rms0 && fl1 == 0,
+          "Stage 6.5 small 12-24 px tags accuracy & zero pose flips", oss.str());
+  }
+  if (const auto* sc = find_scene("frc_1080p_dist_80dm")) {
+    int tp0 = 0, tp1 = 0, fl0 = 0, fl1 = 0;
+    double rms0 = 0.0, rms1 = 0.0, pt0 = 0.0, pr0 = 0.0, pt1 = 0.0, pr1 = 0.0;
+    bool cov0 = false, cov1 = false;
+    eval_scene(*sc, false, tp0, rms0, cov0, &pt0, &pr0, &fl0);
+    eval_scene(*sc, true, tp1, rms1, cov1, &pt1, &pr1, &fl1);
+    std::ostringstream oss;
+    oss << "Stage5=" << std::fixed << std::setprecision(3) << rms0 << "px (t="
+        << std::setprecision(2) << pt0 << "cm) -> Stage6.5=" << std::setprecision(3) << rms1
+        << "px (t=" << std::setprecision(2) << pt1 << "cm)";
+    check(tp1 == static_cast<int>(sc->ground_truth.size()) && rms1 <= rms0 + 0.01 && pt1 <= pt0 + 0.25,
+          "Stage 6.5 8 m distant tag pose accuracy", oss.str());
+  }
+
+  // 11e. Single-CB 4-camera detect_batch() bit-exact parity with per-camera CameraIntrinsics
+  {
+    auto rigs4 = realworld::generate_multi_camera_rig_suite(6000);
+    const auto& rig = rigs4.back();  // rig_4cam_noncoplanar_field
+    gpu_apriltags::DetectorConfig bcfg;
+    bcfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+    bcfg.refine_photometric_interior = true;
+    gpu_apriltags::GpuAprilTagDetector bdet(bcfg);
+
+    std::vector<gpu_apriltags::ImageView> views;
+    std::vector<gpu_apriltags::CameraIntrinsics> intrs;
+    std::vector<gpu_apriltags::DetectionResult> singles;
+    for (size_t c = 0; c < rig.camera_scenes.size(); ++c) {
+      const auto& cs = rig.camera_scenes[c];
+      views.push_back({cs.image.data(), static_cast<uint32_t>(cs.camera.width),
+                       static_cast<uint32_t>(cs.camera.height), static_cast<uint32_t>(cs.camera.width)});
+      const auto cam_i = to_detector_intrinsics(cs.camera);
+      intrs.push_back(cam_i);
+
+      gpu_apriltags::DetectorConfig scfg = bcfg;
+      scfg.camera = cam_i;
+      gpu_apriltags::GpuAprilTagDetector sdet(scfg);
+      singles.push_back(sdet.detect(views.back()));
+    }
+    auto sort_dets = [](std::vector<gpu_apriltags::TagDetection> v) {
+      std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) {
+        if (x.family != y.family) return static_cast<uint32_t>(x.family) < static_cast<uint32_t>(y.family);
+        if (x.id != y.id) return x.id < y.id;
+        if (x.center[0] != y.center[0]) return x.center[0] < y.center[0];
+        return x.center[1] < y.center[1];
+      });
+      return v;
+    };
+    const auto batch_res = bdet.detect_batch(views, intrs);
+    bool exact_ok = (batch_res.size() == singles.size());
+    double max_diff = 0.0;
+    size_t total_dets = 0;
+    for (size_t c = 0; c < singles.size() && exact_ok; ++c) {
+      const auto sa = sort_dets(batch_res[c].detections);
+      const auto sb = sort_dets(singles[c].detections);
+      total_dets += sa.size();
+      if (sa.size() != sb.size()) {
+        exact_ok = false;
+        break;
+      }
+      for (size_t i = 0; i < sb.size(); ++i) {
+        const auto& a = sa[i];
+        const auto& b = sb[i];
+        if (a.id != b.id || a.family != b.family || a.rotation != b.rotation) {
+          exact_ok = false;
+          break;
+        }
+        for (int k = 0; k < 4; ++k) {
+          max_diff = std::max(max_diff,
+                              static_cast<double>(std::hypot(a.corners[k][0] - b.corners[k][0],
+                                                             a.corners[k][1] - b.corners[k][1])));
+        }
+      }
+    }
+    std::ostringstream oss;
+    oss << "cams=" << batch_res.size() << ", total_dets=" << total_dets
+        << ", max_corner_diff=" << std::fixed << std::setprecision(6) << max_diff << " px";
+    check(exact_ok && max_diff == 0.0 && total_dets == 11u,
+          "Single-CB 4-camera detect_batch() bit-exact parity (with Stage 6.5)", oss.str());
+  }
 }
 #endif
 

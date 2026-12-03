@@ -40,7 +40,7 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
 
   const bool need_work = (req_work_px > cap_work_px) || !thresh_img;
   const bool need_tiles = (total_tiles > cap_tiles) || !tile_mask;
-  const bool need_fixed = !counters || !detections || !indirect_args || !cluster_spans;
+  const bool need_fixed = !counters || !detections || !indirect_args || !cluster_spans || !esm_inputs;
 
   constexpr MTLResourceOptions kPriv = MTLResourceStorageModePrivate;
   constexpr MTLResourceOptions kShared = MTLResourceStorageModeShared;
@@ -88,6 +88,7 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
 
   if (need_fixed) {
     roi_hints = alloc_buffer(device, max_roi_hints * sizeof(GpuRoiHintRect), kShared, "roi_hints");
+    esm_inputs = alloc_buffer(device, max_esm_tracks * sizeof(GpuEsmTrackInput), kShared, "esm_inputs");
     detections = alloc_buffer(device, max_detections * sizeof(GpuTagDetection), kShared, "detections");
     counters = alloc_buffer(device, sizeof(GpuPipelineCounters), kShared, "counters");
 
@@ -97,6 +98,65 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
   }
   (void)full_w;
   (void)full_h;
+}
+
+void GpuFrameSlot::ensure_sparse_capacity(id<MTLDevice> device,
+                                          const GpuSparseParams& sp,
+                                          uint32_t num_pols,
+                                          size_t pyr_bytes,
+                                          uint32_t total_tmm) {
+  constexpr MTLResourceOptions kPriv = MTLResourceStorageModePrivate;
+  constexpr MTLResourceOptions kShared = MTLResourceStorageModeShared;
+
+  if (!detections) {
+    detections = alloc_buffer(device, max_detections * sizeof(GpuTagDetection), kShared, "detections");
+  }
+  if (!counters) {
+    counters = alloc_buffer(device, sizeof(GpuPipelineCounters), kShared, "counters");
+  }
+  if (!indirect_args) {
+    indirect_args = alloc_buffer(device, sizeof(GpuIndirectArgTable), kPriv, "indirect_args");
+  }
+  if (!esm_inputs) {
+    esm_inputs = alloc_buffer(device, max_esm_tracks * sizeof(GpuEsmTrackInput), kShared, "esm_inputs");
+  }
+
+  const size_t req_pyr = std::max<size_t>(16u, pyr_bytes);
+  if (!sparse_pyr || req_pyr > cap_sparse_pyr_bytes) {
+    cap_sparse_pyr_bytes = std::max(cap_sparse_pyr_bytes, req_pyr);
+    sparse_pyr = alloc_buffer(device, cap_sparse_pyr_bytes, kPriv, "sparse_pyr");
+  }
+
+  const uint32_t req_tmm = std::max(1u, total_tmm);
+  if (!sparse_tile_mm || req_tmm > cap_sparse_tmm) {
+    cap_sparse_tmm = std::max(cap_sparse_tmm, req_tmm);
+    sparse_tile_mm = alloc_buffer(device, static_cast<size_t>(cap_sparse_tmm) * 4u, kPriv, "sparse_tile_mm");
+  }
+
+  const uint32_t req_regions = std::max(1u, sp.region_w * sp.region_h);
+  if (!sparse_region_noise || req_regions > cap_sparse_regions) {
+    cap_sparse_regions = std::max(cap_sparse_regions, req_regions);
+    sparse_region_noise = alloc_buffer(device, cap_sparse_regions, kPriv, "sparse_region_noise");
+  }
+
+  const uint32_t req_blocks = std::max(1u, sp.total_blocks_per_pol * std::max(1u, num_pols));
+  if (!sparse_block_active || req_blocks > cap_sparse_blocks) {
+    cap_sparse_blocks = std::max(cap_sparse_blocks, req_blocks);
+    sparse_block_active = alloc_buffer(device, cap_sparse_blocks, kPriv, "sparse_block_active");
+    sparse_border_blocks =
+        alloc_buffer(device, static_cast<size_t>(cap_sparse_blocks) * sizeof(uint32_t), kPriv, "sparse_border_blocks");
+    sparse_border_ids = alloc_buffer(device, static_cast<size_t>(cap_sparse_blocks) * 128u * sizeof(uint32_t), kPriv,
+                                     "sparse_border_ids");
+  }
+
+  if (!sparse_blobs) {
+    sparse_blobs =
+        alloc_buffer(device, static_cast<size_t>(max_sparse_blobs) * sizeof(GpuSparseBlob), kPriv, "sparse_blobs");
+    sparse_raw_crops = alloc_buffer(device, static_cast<size_t>(max_sparse_raw_crops) * sizeof(GpuSparseCrop), kPriv,
+                                    "sparse_raw_crops");
+    sparse_crops =
+        alloc_buffer(device, static_cast<size_t>(max_sparse_crops) * sizeof(GpuSparseCrop), kPriv, "sparse_crops");
+  }
 }
 
 id<MTLBuffer> GpuFrameSlot::prepare_input_buffer(id<MTLDevice> device,

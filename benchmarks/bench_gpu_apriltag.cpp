@@ -28,8 +28,9 @@ std::string roi_mode_short(gpu_apriltags::RoiMode mode) {
     switch (mode) {
         case gpu_apriltags::RoiMode::Disabled:         return "roi_off";
         case gpu_apriltags::RoiMode::AutoTileFilter:   return "roi_auto";
-        case gpu_apriltags::RoiMode::TemporalTracking: return "roi_temporal";
-        case gpu_apriltags::RoiMode::ExternalMask:     return "roi_ext";
+        case gpu_apriltags::RoiMode::TemporalTracking:  return "roi_temporal";
+        case gpu_apriltags::RoiMode::ExternalMask:      return "roi_ext";
+        case gpu_apriltags::RoiMode::DirectEsmTracking: return "esm_track";
     }
     return "roi_unk";
 }

@@ -52,6 +52,16 @@ struct KernelNames {
   static constexpr const char* kDecodeCandidateQuads = "decode_candidate_quads";
   static constexpr const char* kWriteNmsIndirectArgs = "write_nms_indirect_args";
   static constexpr const char* kNmsDeduplicateDetections = "nms_deduplicate_detections";
+  static constexpr const char* kPhotometricRefineDetections = "photometric_refine_detections";
+
+  static constexpr const char* kEsmTrackTags = "esm_track_tags";
+  static constexpr const char* kEsmTrackTagsPinhole = "esm_track_tags_pinhole";
+
+  // Phase 3B: Sparse Multi-Scale Proposal + 32 KB SRAM Crop Megakernel
+  static constexpr const char* kSparsePyramidAndTileGate = "sparse_pyramid_and_tile_gate";
+  static constexpr const char* kSparseHa4BlockCcl = "sparse_ha4_block_ccl";
+  static constexpr const char* kSparseStitchAndPropose = "sparse_stitch_and_propose";
+  static constexpr const char* kSramCropRefineAndDecode = "sram_crop_refine_and_decode";
 };
 
 class MetalContext {

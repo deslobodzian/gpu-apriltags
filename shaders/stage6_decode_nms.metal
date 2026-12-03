@@ -958,6 +958,9 @@ kernel void write_nms_indirect_args(
   indirect_args->nms_tg.threadgroups_x = (raw_count > 0u) ? 1u : 0u;
   indirect_args->nms_tg.threadgroups_y = 1u;
   indirect_args->nms_tg.threadgroups_z = 1u;
+  indirect_args->photometric_tg.threadgroups_x = 0u;
+  indirect_args->photometric_tg.threadgroups_y = 1u;
+  indirect_args->photometric_tg.threadgroups_z = 1u;
 }
 
 // ===========================================================================
@@ -1079,15 +1082,19 @@ static inline bool s6_dets_conflict(
 }
 
 kernel void nms_deduplicate_detections(
-    constant GpuFrameParams&    params     [[buffer(0)]],
-    device GpuTagDetection*     detections [[buffer(1)]],
-    device GpuPipelineCounters* counters   [[buffer(2)]],
-    uint                        lid        [[thread_index_in_threadgroup]])
+    constant GpuFrameParams&    params        [[buffer(0)]],
+    device GpuTagDetection*     detections    [[buffer(1)]],
+    device GpuPipelineCounters* counters      [[buffer(2)]],
+    device GpuIndirectArgTable* indirect_args [[buffer(3)]],
+    uint                        lid           [[thread_index_in_threadgroup]])
 {
   uint n = min(min(counters->raw_detection_count, params.max_detections), S6_MAX_NMS_DETS);
   if (n == 0u) {
     if (lid == 0u) {
       counters->final_detection_count = 0u;
+      indirect_args->photometric_tg.threadgroups_x = 0u;
+      indirect_args->photometric_tg.threadgroups_y = 1u;
+      indirect_args->photometric_tg.threadgroups_z = 1u;
     }
     return;
   }
@@ -1137,5 +1144,9 @@ kernel void nms_deduplicate_detections(
       detections[i].valid = 0u;
     }
     counters->final_detection_count = dst;
+    indirect_args->photometric_tg.threadgroups_x =
+        (params.refine_photometric_interior != 0u) ? dst : 0u;
+    indirect_args->photometric_tg.threadgroups_y = 1u;
+    indirect_args->photometric_tg.threadgroups_z = 1u;
   }
 }

@@ -35,13 +35,15 @@ using namespace metal;
 #define GPU_APRILTAG_OVERFLOW_EDGES      (1u << 1)
 #define GPU_APRILTAG_OVERFLOW_CLUSTERS   (1u << 2)
 #define GPU_APRILTAG_OVERFLOW_QUADS      (1u << 3)
-#define GPU_APRILTAG_OVERFLOW_DETECTIONS (1u << 4)
+#define GPU_APRILTAG_OVERFLOW_DETECTIONS   (1u << 4)
+#define GPU_APRILTAG_OVERFLOW_SPARSE_CROPS (1u << 5)
 
 // ROI mode values matching gpu_apriltags::RoiMode
 #define GPU_APRILTAG_ROI_MODE_DISABLED   0u
 #define GPU_APRILTAG_ROI_MODE_AUTO_TILE  1u
 #define GPU_APRILTAG_ROI_MODE_TEMPORAL   2u
 #define GPU_APRILTAG_ROI_MODE_EXTERNAL   3u
+#define GPU_APRILTAG_ROI_MODE_DIRECT_ESM 4u
 
 // Quad / cluster flags
 #define GPU_APRILTAG_FLAG_REVERSED_BORDER (1u << 0)
@@ -132,9 +134,13 @@ struct GPU_APRILTAG_ALIGN(16) GpuFrameParams {
   float    cam_k5;
 
   float    cam_k6;
-  uint32_t _cam_pad0;
-  uint32_t _cam_pad1;
-  uint32_t _cam_pad2;
+  uint32_t refine_photometric_interior; // 0 or 1 (Stage 6.5 direct interior-edge refinement)
+  uint32_t photometric_max_iters;       // LM / ESM iteration cap (default 5)
+  uint32_t esm_max_iters;
+
+  float    esm_min_ncc;
+  float    esm_max_corner_shift_px;
+  uint32_t _pad_params[2];
 };
 
 // ---------------------------------------------------------------------------
@@ -217,6 +223,35 @@ struct GPU_APRILTAG_ALIGN(16) GpuTagFamilyDesc {
 };
 
 // ---------------------------------------------------------------------------
+// Direct ESM Homography Video Tracker Input (1 entry per tracked tag)
+// ---------------------------------------------------------------------------
+#define GPU_APRILTAG_ESM_FLAG_HAS_WB (1u << 0)
+
+struct GPU_APRILTAG_ALIGN(16) GpuEsmTrackInput {
+  int32_t  tag_id;
+  uint32_t family_id;
+  uint32_t family_index;     // index into family_descs[]
+  uint32_t rotation;         // 0, 1, 2, or 3 quarter-turns (matching GpuTagDetection::rotation)
+
+  uint32_t wb;               // width_at_border (e.g. 8 for tag36h11)
+  uint32_t total_w;          // total_width (e.g. 10 for tag36h11)
+  uint32_t reversed_border;  // 0 = normal black border, 1 = white border
+  uint32_t flags;            // GPU_APRILTAG_ESM_FLAG_*
+
+  uint64_t code_bits;        // canonical dictionary codeword (family_codes[code_offset + tag_id])
+  float    prev_white;       // previous frame estimated white level
+  float    prev_black;       // previous frame estimated black level
+
+  // Predicted corners in full-resolution (distorted) pixel coordinates, CCW order:
+  //   c0 = (-1, +1) [BL], c1 = (+1, +1) [BR], c2 = (+1, -1) [TR], c3 = (-1, -1) [TL]
+  float    corners[8];
+
+  // Predicted row-major 3x3 homography mapping canonical [-1, 1]^2 -> image pixels
+  float    homography[9];
+  float    _pad[3];
+};
+
+// ---------------------------------------------------------------------------
 // Stage 6 & 7: Decoded Tag Detection (read directly from shared memory)
 // ---------------------------------------------------------------------------
 struct GPU_APRILTAG_ALIGN(16) GpuTagDetection {
@@ -238,6 +273,58 @@ struct GPU_APRILTAG_ALIGN(16) GpuTagDetection {
 };
 
 // ---------------------------------------------------------------------------
+// Phase 3B: Sparse Multi-Scale Proposal + 32 KB SRAM Crop Megakernel ABI
+// ---------------------------------------------------------------------------
+struct GPU_APRILTAG_ALIGN(16) GpuSparseCrop {
+  uint32_t x0;
+  uint32_t y0;
+  uint32_t x1;
+  uint32_t y1;
+  uint32_t scale;     // pyramid level 0..3
+  uint32_t polarity;  // 0 = normal black border, 1 = reversed white border
+  uint32_t flags;
+  uint32_t _pad;
+};
+
+struct GPU_APRILTAG_ALIGN(16) GpuSparseBlob {
+  uint32_t parent;
+  uint32_t min_x;
+  uint32_t min_y;
+  uint32_t max_x;
+  uint32_t max_y;
+  uint32_t fg_count;
+  uint32_t level_pol;  // (polarity << 8) | level
+  uint32_t _pad;
+};
+
+struct GPU_APRILTAG_ALIGN(16) GpuSparseParams {
+  uint32_t base_stride;       // s0 = max(1, min_tag_px * 3 / (4 * max_wb))
+  uint32_t num_levels;        // 1..4
+  uint32_t polarity_mask;     // bit 0 = dark border, bit 1 = reversed white border
+  uint32_t min_tag_px;
+
+  uint32_t lvl_w[4];          // pyramid width per level
+  uint32_t lvl_h[4];          // pyramid height per level
+  uint32_t lvl_tile_w[4];     // 4x4 tile grid width per level
+  uint32_t lvl_tile_h[4];     // 4x4 tile grid height per level
+  uint32_t lvl_blk_w[4];      // 32x32 block grid width per level
+  uint32_t lvl_blk_h[4];      // 32x32 block grid height per level
+  uint32_t lvl_pyr_off[4];    // byte offset into flat pyramid pixel buffer (L0..L3)
+  uint32_t lvl_tmm_off[4];    // uchar2 offset into flat tile_minmax buffer (L0..L3)
+  uint32_t lvl_blk_off[4];    // block index offset into flat block_active / block_border_ids
+
+  uint32_t total_blocks_per_pol;
+  uint32_t region_w;          // lvl_blk_w[0]
+  uint32_t region_h;          // lvl_blk_h[0]
+  uint32_t max_sparse_blobs;
+
+  uint32_t max_raw_crops;
+  uint32_t max_sparse_crops;
+  uint32_t base_min_contrast;
+  uint32_t _pad0;
+};
+
+// ---------------------------------------------------------------------------
 // Per-frame GPU Atomic Counters & Telemetry (MTLResourceStorageModeShared)
 // ---------------------------------------------------------------------------
 struct GPU_APRILTAG_ALIGN(16) GpuPipelineCounters {
@@ -252,7 +339,12 @@ struct GPU_APRILTAG_ALIGN(16) GpuPipelineCounters {
   uint32_t overflow_flags;
 
   uint32_t total_tiles;
-  uint32_t _pad[7];
+  uint32_t sparse_blob_count;
+  uint32_t sparse_border_block_count;
+  uint32_t sparse_raw_crop_count;
+
+  uint32_t sparse_crop_count;
+  uint32_t _pad[3];
 };
 
 // ---------------------------------------------------------------------------
@@ -279,11 +371,15 @@ struct GPU_APRILTAG_ALIGN(16) GpuIndirectArgTable {
   uint32_t _pad8;
   GpuDispatchIndirectArgs nms_tg;             // {raw_detection_count > 0 ? 1 : 0, 1, 1}
   uint32_t _pad9;
+  GpuDispatchIndirectArgs photometric_tg;     // {final_detection_count, 1, 1}
+  uint32_t _pad10;
+  GpuDispatchIndirectArgs crops_tg;           // {sparse_crop_count, 1, 1}
+  uint32_t _pad11;
 };
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(GpuDispatchIndirectArgs) == 12, "MTLDispatchThreadgroupsIndirectArguments ABI mismatch");
-static_assert(sizeof(GpuFrameParams) == 208, "GpuFrameParams size mismatch");
+static_assert(sizeof(GpuFrameParams) == 224, "GpuFrameParams size mismatch");
 static_assert(sizeof(GpuRoiTile) == 4, "GpuRoiTile size mismatch");
 static_assert(sizeof(GpuRoiHintRect) == 16, "GpuRoiHintRect size mismatch");
 static_assert(sizeof(GpuBlobExtent) == 16, "GpuBlobExtent size mismatch");
@@ -291,7 +387,11 @@ static_assert(sizeof(GpuEdgePoint) == 8, "GpuEdgePoint size mismatch");
 static_assert(sizeof(GpuClusterSpan) == 16, "GpuClusterSpan size mismatch");
 static_assert(sizeof(GpuCandidateQuad) == 96, "GpuCandidateQuad size mismatch");
 static_assert(sizeof(GpuTagFamilyDesc) == 224, "GpuTagFamilyDesc size mismatch");
+static_assert(sizeof(GpuEsmTrackInput) == 128, "GpuEsmTrackInput size mismatch");
 static_assert(sizeof(GpuTagDetection) == 160, "GpuTagDetection size mismatch");
+static_assert(sizeof(GpuSparseCrop) == 32, "GpuSparseCrop size mismatch");
+static_assert(sizeof(GpuSparseBlob) == 32, "GpuSparseBlob size mismatch");
+static_assert(sizeof(GpuSparseParams) == 192, "GpuSparseParams size mismatch");
 static_assert(sizeof(GpuPipelineCounters) == 64, "GpuPipelineCounters size mismatch");
-static_assert(sizeof(GpuIndirectArgTable) == 160, "GpuIndirectArgTable size mismatch");
+static_assert(sizeof(GpuIndirectArgTable) == 192, "GpuIndirectArgTable size mismatch");
 #endif

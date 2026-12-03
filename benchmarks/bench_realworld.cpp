@@ -29,7 +29,7 @@
 //        -o build_realworld/bench_realworld_pose
 //
 // Usage:
-//   ./bench_realworld [--iters N] [--warmup W] [--csv path/to/out.csv] [--ab-distortion]
+//   ./bench_realworld [--iters N] [--warmup W] [--csv path/to/out.csv] [--ab-distortion] [--ab-photometric]
 // ============================================================================
 
 #include <algorithm>
@@ -65,7 +65,8 @@ using Clock = std::chrono::steady_clock;
 struct BenchOptions {
   int warmup_iters = 5;
   int timed_iters = 25;
-  bool ab_distortion = false;  // Compare uncalibrated vs calibrated Stage 5/6 on distorted scenes
+  bool ab_distortion = false;   // Compare uncalibrated vs calibrated Stage 5/6 on distorted scenes
+  bool ab_photometric = false;  // Compare Stage 5 vs Stage 6.5 photometric interior-edge refinement
   std::string csv_path;
 };
 
@@ -396,6 +397,7 @@ ScenarioRow benchmark_gpu_single_scene(
     const realworld::RealWorldScene& sc,
     const BenchOptions& opts,
     bool pass_camera_calibration,
+    bool enable_photometric,
     const std::string& backend_label) {
   gpu_apriltags::DetectorConfig cfg;
   cfg.families = {
@@ -406,6 +408,7 @@ ScenarioRow benchmark_gpu_single_scene(
   cfg.quad_decimate = 1.0f;
   cfg.max_hamming = 2;
   cfg.allow_contiguous_3bit = true;
+  cfg.refine_photometric_interior = enable_photometric;
   if (pass_camera_calibration) {
     cfg.camera = to_gpu_intrinsics(sc.camera);
   }
@@ -627,6 +630,109 @@ void benchmark_4cam_rig_workload(
 #endif
 
   rows_out.push_back(row);
+
+  // Single-CB multi-camera batch detection (`detect_batch`) with per-camera intrinsics
+  auto run_batch_mode = [&](bool enable_photo, const std::string& label) {
+    gpu_apriltags::DetectorConfig bcfg = cfg;
+    bcfg.refine_photometric_interior = enable_photo;
+    gpu_apriltags::GpuAprilTagDetector bdet(bcfg);
+    bdet.warmup(static_cast<uint32_t>(W), static_cast<uint32_t>(H));
+
+    std::vector<gpu_apriltags::SharedImageBuffer> bshared;
+    bshared.reserve(n_cams);
+    std::vector<const gpu_apriltags::SharedImageBuffer*> ptrs;
+    ptrs.reserve(n_cams);
+    std::vector<gpu_apriltags::CameraIntrinsics> cam_intrinsics;
+    cam_intrinsics.reserve(n_cams);
+    for (size_t c = 0; c < n_cams; ++c) {
+      auto buf = bdet.allocate_shared_image(static_cast<uint32_t>(W), static_cast<uint32_t>(H));
+      for (int y = 0; y < H; ++y) {
+        std::memcpy(buf.data() + static_cast<size_t>(y) * buf.stride(),
+                    rig.camera_scenes[c].image.data() + static_cast<size_t>(y) * W,
+                    static_cast<size_t>(W));
+      }
+      bshared.push_back(std::move(buf));
+      cam_intrinsics.push_back(to_gpu_intrinsics(rig.camera_scenes[c].camera));
+    }
+    for (size_t c = 0; c < n_cams; ++c) {
+      ptrs.push_back(&bshared[c]);
+    }
+
+    std::vector<gpu_apriltags::DetectionResult> batch_res;
+    for (int i = 0; i < opts.warmup_iters; ++i) {
+      batch_res = bdet.detect_batch(ptrs, cam_intrinsics);
+    }
+
+    std::vector<double> batch_ms;
+    batch_ms.reserve(static_cast<size_t>(opts.timed_iters));
+    for (int i = 0; i < opts.timed_iters; ++i) {
+      const auto t0 = Clock::now();
+      batch_res = bdet.detect_batch(ptrs, cam_intrinsics);
+      const auto t1 = Clock::now();
+      batch_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+
+    ScenarioRow brow;
+    brow.backend = label;
+    brow.category = "multi_cam_batched";
+    brow.scene_name = rig.name;
+    brow.width = W;
+    brow.height = H;
+    brow.timing = summarize_ms(std::move(batch_ms));
+
+    double b_total_sq = 0.0;
+    for (size_t c = 0; c < n_cams; ++c) {
+      ScenarioRow cam_r;
+      auto eval_dets = convert_gpu_dets(batch_res[c].detections);
+      match_detections_to_gt(rig.camera_scenes[c].ground_truth, eval_dets, cam_r);
+      brow.gt_count += cam_r.gt_count;
+      brow.det_count += cam_r.det_count;
+      brow.tp += cam_r.tp;
+      brow.fp += cam_r.fp;
+      brow.wrong_id += cam_r.wrong_id;
+      b_total_sq += cam_r.rms_corner_px * cam_r.rms_corner_px * 4.0 * cam_r.tp;
+      brow.max_corner_px = std::max(brow.max_corner_px, cam_r.max_corner_px);
+    }
+    brow.recall = (brow.gt_count > 0) ? (static_cast<double>(brow.tp) / brow.gt_count) : 1.0;
+    brow.rms_corner_px = (brow.tp > 0) ? std::sqrt(b_total_sq / (4.0 * brow.tp)) : 0.0;
+
+#ifdef REALWORLD_WITH_POSE
+    gpu_apriltags::TagFieldLayout blayout;
+    for (const auto& e : rig.field_layout) {
+      blayout.add_tag(e.id, to_pose_se3(e.T_field_tag), e.tag_size_m);
+    }
+    gpu_apriltags::CameraRig bpose_rig;
+    std::vector<gpu_apriltags::TagObservation> ball_obs;
+    for (size_t c = 0; c < n_cams; ++c) {
+      bpose_rig.add_camera(static_cast<int32_t>(c),
+                           to_pose_camera(rig.mounts[c].intrinsics),
+                           to_pose_se3(rig.mounts[c].T_robot_cam));
+      for (const auto& d : batch_res[c].detections) {
+        ball_obs.push_back(gpu_apriltags::TagObservation::from_detection(
+            d, 0.1651, 0.5, 0.0, static_cast<int32_t>(c)));
+      }
+    }
+    const auto bpt0 = Clock::now();
+    const auto bpose = gpu_apriltags::solve_multi_camera(ball_obs, blayout, bpose_rig);
+    const auto bpt1 = Clock::now();
+    if (bpose.valid) {
+      const auto T_gt = to_pose_se3(rig.T_field_robot);
+      brow.has_pose = true;
+      brow.pose_trans_rms_cm = gpu_apriltags::vec3_norm(gpu_apriltags::vec3_sub(bpose.pose.t, T_gt.t)) * 100.0;
+      brow.pose_rot_rms_deg = gpu_apriltags::vec3_norm(
+          gpu_apriltags::log_so3(gpu_apriltags::mat3_mul(gpu_apriltags::mat3_transpose(T_gt.R), bpose.pose.R))) *
+          realworld::kRadToDeg;
+      brow.pose_flips = (brow.pose_rot_rms_deg > 25.0) ? 1 : 0;
+      brow.pose_solve_us = std::chrono::duration<double, std::micro>(bpt1 - bpt0).count();
+    }
+#endif
+    rows_out.push_back(brow);
+  };
+
+  run_batch_mode(false, "metal_gpu_batch_" + std::to_string(n_cams) + "cam");
+  if (opts.ab_photometric) {
+    run_batch_mode(true, "metal_gpu_batch_photo_" + std::to_string(n_cams) + "cam");
+  }
 }
 
 #endif  // !REALWORLD_STANDALONE
@@ -645,8 +751,10 @@ int main(int argc, char** argv) {
       opts.csv_path = argv[++i];
     } else if (arg == "--ab-distortion") {
       opts.ab_distortion = true;
+    } else if (arg == "--ab-photometric") {
+      opts.ab_photometric = true;
     } else if (arg == "--help" || arg == "-h") {
-      std::cout << "Usage: bench_realworld [--iters N] [--warmup W] [--csv out.csv] [--ab-distortion]\n";
+      std::cout << "Usage: bench_realworld [--iters N] [--warmup W] [--csv out.csv] [--ab-distortion] [--ab-photometric]\n";
       return 0;
     }
   }
@@ -726,9 +834,12 @@ int main(int argc, char** argv) {
   rows.reserve(scenes.size() + rigs.size() + 8);
 
   for (const auto& sc : scenes) {
-    rows.push_back(benchmark_gpu_single_scene(sc, opts, true, "metal_gpu_cal"));
+    rows.push_back(benchmark_gpu_single_scene(sc, opts, true, false, "metal_gpu_cal"));
+    if (opts.ab_photometric) {
+      rows.push_back(benchmark_gpu_single_scene(sc, opts, true, true, "metal_gpu_photo"));
+    }
     if (opts.ab_distortion && sc.category == realworld::ScenarioCategory::WideAngleDistortion) {
-      rows.push_back(benchmark_gpu_single_scene(sc, opts, false, "metal_gpu_uncal"));
+      rows.push_back(benchmark_gpu_single_scene(sc, opts, false, false, "metal_gpu_uncal"));
     }
   }
   for (const auto& rig : rigs) {

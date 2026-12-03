@@ -42,14 +42,19 @@ constexpr const char* kFastKernelNames[] = {
     KernelNames::kWriteClustersIndirectArgs,
     KernelNames::kFitQuadsPerCluster,
     KernelNames::kWriteQuadsIndirectArgs,
+    KernelNames::kSparsePyramidAndTileGate,
+    KernelNames::kSparseHa4BlockCcl,
+    KernelNames::kSparseStitchAndPropose,
 };
 
-// Stage 5–7 precision-sensitive kernels compiled in a separate MTLMathModeSafe library.
+// Stage 5–7 & Direct ESM precision-sensitive kernels compiled in a separate MTLMathModeSafe library.
 constexpr const char* kSafeKernelNames[] = {
     KernelNames::kRefineQuadEdges,
     KernelNames::kDecodeCandidateQuads,
     KernelNames::kWriteNmsIndirectArgs,
     KernelNames::kNmsDeduplicateDetections,
+    KernelNames::kPhotometricRefineDetections,
+    KernelNames::kSramCropRefineAndDecode,
 };
 
 constexpr const char* kFastDiskShaderOrder[] = {
@@ -59,24 +64,31 @@ constexpr const char* kFastDiskShaderOrder[] = {
     "stage2_ccl.metal",
     "stage3_edges_sort.metal",
     "stage4_quad_fit.metal",
+    "stage_sparse_megakernel.metal",
 };
 
 constexpr const char* kSafeDiskShaderOrder[] = {
     "common_utils.metal",
     "stage5_refine_edges.metal",
     "stage6_decode_nms.metal",
+    "stage6b_photometric_refine.metal",
+    "stage_esm_track.metal",
+    "stage_sparse_megakernel.metal",
 };
 
 bool is_safe_chunk_name(const char* name) {
   std::string s(name);
   return s.find("stage5_refine_edges.metal") != std::string::npos ||
-         s.find("stage6_decode_nms.metal") != std::string::npos;
+         s.find("stage6_decode_nms.metal") != std::string::npos ||
+         s.find("stage6b_photometric_refine.metal") != std::string::npos ||
+         s.find("stage_esm_track.metal") != std::string::npos;
 }
 
 bool is_shared_chunk_name(const char* name) {
   std::string s(name);
   return s.find("gpu_types.h") != std::string::npos ||
-         s.find("common_utils.metal") != std::string::npos;
+         s.find("common_utils.metal") != std::string::npos ||
+         s.find("stage_sparse_megakernel.metal") != std::string::npos;
 }
 
 uint64_t fnv1a_64(const std::string& data) {
@@ -161,7 +173,7 @@ MetalContext::MetalContext(const std::string& shader_dir) {
 
 void MetalContext::load_library_and_psos(const std::string& shader_dir) {
   std::string fast_source;
-  std::string safe_source;
+  std::string safe_source = "#define GPU_APRILTAG_SAFE_MATH 1\n";
   uint64_t source_hash = 0;
 
   if (!shader_dir.empty()) {
@@ -318,6 +330,38 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
   for (const char* name : kSafeKernelNames) {
     build_pso(library_safe_, name);
   }
+
+  // Specialized Direct ESM PSOs (pinhole dead-code-eliminates all lens distortion math!).
+  auto build_esm_pso = [&](const char* key_name, bool use_dist) {
+    MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+    [fcv setConstantValue:&use_dist type:MTLDataTypeBool atIndex:0];
+    NSError* fn_err = nil;
+    id<MTLFunction> fn = [library_safe_ newFunctionWithName:@"esm_track_tags" constantValues:fcv error:&fn_err];
+    if (!fn) {
+      missing_kernels_.emplace_back(key_name);
+      return;
+    }
+    MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+    desc.computeFunction = fn;
+    desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+    if (archive) {
+      desc.binaryArchives = @[ archive ];
+    }
+    NSError* pso_err = nil;
+    id<MTLComputePipelineState> pso =
+        [device_ newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&pso_err];
+    if (!pso) {
+      std::string msg = pso_err ? std::string(pso_err.localizedDescription.UTF8String) : "unknown error";
+      throw std::runtime_error(std::string("Failed to create Metal PSO for kernel '") + key_name + "': " + msg);
+    }
+    if (archive && archive_dirty) {
+      NSError* add_err = nil;
+      [archive addComputePipelineFunctionsWithDescriptor:desc error:&add_err];
+    }
+    psos_.emplace(key_name, pso);
+  };
+  build_esm_pso(KernelNames::kEsmTrackTags, true);
+  build_esm_pso(KernelNames::kEsmTrackTagsPinhole, false);
 
   if (archive && archive_dirty && archive_url && !psos_.empty()) {
     NSError* save_err = nil;
