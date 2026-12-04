@@ -1088,11 +1088,13 @@ kernel void sparse_stitch_and_propose(
       final_crops = sp.max_sparse_crops;
       counters->overflow_flags |= GPU_APRILTAG_OVERFLOW_SPARSE_CROPS;
     }
+    const uint32_t num_pols = (sp.polarity_mask == 3u) ? 2u : 1u;
+    const uint32_t total_blocks = sp.total_blocks_per_pol * num_pols;
     counters->sparse_crop_count = final_crops;
     counters->candidate_quad_count = final_crops;
     counters->valid_blob_count = num_blobs;
-    counters->total_tiles = sp.lvl_tile_w[0] * sp.lvl_tile_h[0];
-    counters->active_tile_count = num_bb * 64u;
+    counters->total_tiles = total_blocks;
+    counters->active_tile_count = min(num_bb, total_blocks);
     indirect_args->crops_tg.threadgroups_x = final_crops;
     indirect_args->crops_tg.threadgroups_y = 1u;
     indirect_args->crops_tg.threadgroups_z = 1u;

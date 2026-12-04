@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -6,6 +7,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -1863,6 +1865,121 @@ int main(int argc, char** argv) {
     test_phase3a_direct_esm_tracker(shader_dir);
     test_sparse_megakernel(shader_dir);
     test_phase3_composability(shader_dir);
+
+    // 9. Regression tests: Dense detect_batch ROI remapping, thread safety, Sparse tile_rejection_rate
+    auto test_regression_fixes = [&](const std::string& sdir) {
+        std::cout << "\n--- Test 9: Regression Fixes (Dense Batch ESM/External, Multi-Thread, Sparse Tile Stats) ---\n";
+
+        const auto sc0 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Sparse, 9910});
+        const auto sc1 = bench::generate_benchmark_scene({1280, 720, bench::SceneType::Sparse, 9911});
+        const auto sc2 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Challenging, 9912});
+        const std::vector<const bench::TestScene*> scs = {&sc0, &sc1, &sc2};
+
+        // 9a. DenseAprilTag3 detect_batch with DirectEsmTracking & ExternalMask must not zero tile_mask
+        for (gpu_apriltags::RoiMode mode : {gpu_apriltags::RoiMode::DirectEsmTracking,
+                                            gpu_apriltags::RoiMode::ExternalMask}) {
+            gpu_apriltags::DetectorConfig cfg{};
+            cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+            cfg.pipeline_mode = gpu_apriltags::PipelineMode::DenseAprilTag3;
+            cfg.roi.mode = mode;
+            cfg.inflight_frames = 2;
+            cfg.shader_dir = sdir;
+
+            gpu_apriltags::GpuAprilTagDetector det(cfg);
+            std::vector<gpu_apriltags::SharedImageBuffer> sbs;
+            std::vector<const gpu_apriltags::SharedImageBuffer*> ptrs;
+            for (const auto* sc : scs) {
+                sbs.push_back(upload_shared(det, sc->image.data(), sc->width, sc->height));
+            }
+            for (auto& sb : sbs) ptrs.push_back(&sb);
+
+            const auto res = det.detect_batch(ptrs);
+            int tp = 0, gt = 0, fp = 0;
+            for (size_t i = 0; i < scs.size(); ++i) {
+                const auto st = bench::evaluate_detections(scs[i]->ground_truth, to_bench_dets(res[i].detections));
+                tp += st.tp;
+                gt += st.gt_count;
+                fp += st.fp;
+            }
+            std::ostringstream oss;
+            oss << "Dense detect_batch (roi=" << (mode == gpu_apriltags::RoiMode::DirectEsmTracking ? "ESM" : "External")
+                << ", 3 views) -> TP=" << tp << "/" << gt << " FP=" << fp;
+            check(res.size() == 3 && tp == gt && fp == 0, oss.str());
+        }
+
+        // 9b. Multi-threaded concurrent detect() + detect_batch() (triggers slots growth) + set_roi_config()
+        {
+            gpu_apriltags::DetectorConfig cfg{};
+            cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+            cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+            cfg.min_tag_px = 22;
+            cfg.inflight_frames = 2;  // Smaller than 4-cam batch to force dynamic slot growth under contention
+            cfg.shader_dir = sdir;
+
+            gpu_apriltags::GpuAprilTagDetector det(cfg);
+            auto sb0 = upload_shared(det, sc0.image.data(), sc0.width, sc0.height);
+            auto sb1 = upload_shared(det, sc1.image.data(), sc1.width, sc1.height);
+            auto sb2 = upload_shared(det, sc2.image.data(), sc2.width, sc2.height);
+
+            std::atomic<int> failures{0};
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 3; ++t) {
+                threads.emplace_back([&, t]() {
+                    for (int iter = 0; iter < 6; ++iter) {
+                        const auto& sc = (t == 0) ? sc0 : ((t == 1) ? sc1 : sc2);
+                        const auto& sb = (t == 0) ? sb0 : ((t == 1) ? sb1 : sb2);
+                        const auto r = det.detect(sb);
+                        const auto st = bench::evaluate_detections(sc.ground_truth, to_bench_dets(r.detections));
+                        if (st.tp != st.gt_count || st.fp != 0) ++failures;
+                    }
+                });
+            }
+            threads.emplace_back([&]() {
+                const std::vector<const gpu_apriltags::SharedImageBuffer*> batch_ptrs = {&sb0, &sb1, &sb2, &sb0};
+                for (int iter = 0; iter < 4; ++iter) {
+                    const auto br = det.detect_batch(batch_ptrs);
+                    if (br.size() != 4) { ++failures; continue; }
+                    if (bench::evaluate_detections(sc0.ground_truth, to_bench_dets(br[0].detections)).tp !=
+                        static_cast<int>(sc0.ground_truth.size())) ++failures;
+                    if (bench::evaluate_detections(sc1.ground_truth, to_bench_dets(br[1].detections)).tp !=
+                        static_cast<int>(sc1.ground_truth.size())) ++failures;
+                    if (iter == 1) {
+                        gpu_apriltags::RoiConfig rc = det.config().roi;
+                        det.set_roi_config(rc);
+                    }
+                }
+            });
+            for (auto& th : threads) th.join();
+            check(failures.load() == 0, "Multi-threaded concurrent detect() + 4-cam detect_batch() + set_roi_config() -> 0 failures");
+        }
+
+        // 9c. SparseMegakernel tile_rejection_rate() must stay in [0, 1] on cluttered single- and dual-polarity scenes
+        {
+            const auto sc_clutter = bench::generate_benchmark_scene({1920, 1080, bench::SceneType::Empty, 9920});
+            for (bool dual_pol : {false, true}) {
+                gpu_apriltags::DetectorConfig cfg{};
+                cfg.families = dual_pol
+                                   ? std::vector<gpu_apriltags::TagFamilyId>{gpu_apriltags::TagFamilyId::Tag36h11,
+                                                                             gpu_apriltags::TagFamilyId::TagStandard41h12}
+                                   : std::vector<gpu_apriltags::TagFamilyId>{gpu_apriltags::TagFamilyId::Tag36h11};
+                cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+                cfg.min_tag_px = 16;
+                cfg.shader_dir = sdir;
+
+                gpu_apriltags::GpuAprilTagDetector det(cfg);
+                auto sb = upload_shared(det, sc_clutter.image.data(), sc_clutter.width, sc_clutter.height);
+                const auto res = det.detect(sb);
+                const float rej = res.stats.tile_rejection_rate();
+                std::ostringstream oss;
+                oss << "SparseMegakernel tile_rejection_rate (dual_pol=" << (dual_pol ? "yes" : "no")
+                    << ") -> active=" << res.stats.active_tiles << "/" << res.stats.total_tiles
+                    << " rej=" << std::fixed << std::setprecision(1) << (rej * 100.0f) << "%";
+                check(res.stats.total_tiles > 0u && res.stats.active_tiles <= res.stats.total_tiles &&
+                      rej >= 0.0f && rej <= 1.0f, oss.str());
+            }
+        }
+    };
+    test_regression_fixes(shader_dir);
 
     if (g_failures > 0) {
         std::cerr << "\nGPU TEST SUITE FAILED with " << g_failures << " failure(s).\n";

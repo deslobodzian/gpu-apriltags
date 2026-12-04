@@ -67,7 +67,7 @@ struct GpuAprilTagDetector::Impl {
   std::mutex slot_mutex;
   std::condition_variable slot_cv;
   std::vector<uint32_t> free_slots;
-  uint64_t next_frame_id = 0;
+  std::atomic<uint64_t> next_frame_id{0};
 
   // Temporal ROI & Direct ESM tracking state (protected by temporal_mutex for async safety)
   struct TrackedTagState {
@@ -140,6 +140,19 @@ struct GpuAprilTagDetector::Impl {
       }
     }
     slot_cv.notify_all();
+  }
+
+  // Thread-safe access to a caller-owned slot (safe even if another thread grows `slots`).
+  detail::GpuFrameSlot& get_slot(uint32_t idx) {
+    std::lock_guard<std::mutex> lock(slot_mutex);
+    return *slots[idx];
+  }
+
+  // Wait until all in-flight slots are idle and hold `slot_mutex` for exclusive reconfiguration.
+  std::unique_lock<std::mutex> lock_all_slots_idle() {
+    std::unique_lock<std::mutex> lock(slot_mutex);
+    slot_cv.wait(lock, [&]() { return free_slots.size() == slots.size(); });
+    return lock;
   }
 
   // Pre-cached Metal PSOs (zero per-frame string/hash lookups on hot path)
@@ -729,7 +742,7 @@ struct GpuAprilTagDetector::Impl {
                                  uint64_t fid) {
     require_pipeline_ready();
 
-    auto& slot = *slots[slot_idx];
+    auto& slot = get_slot(slot_idx);
     uint32_t num_pols = 1u;
     size_t pyr_bytes = 0u;
     uint32_t total_tmm = 0u;
@@ -897,14 +910,15 @@ struct GpuAprilTagDetector::Impl {
                           uint64_t override_fid = UINT64_MAX) {
     require_pipeline_ready();
 
-    auto& slot = *slots[slot_idx];
+    auto& slot = get_slot(slot_idx);
     const uint32_t work_w = std::max(1u, static_cast<uint32_t>(std::floor(full_w / config.quad_decimate)));
     const uint32_t work_h = std::max(1u, static_cast<uint32_t>(std::floor(full_h / config.quad_decimate)));
     const uint32_t ts = config.roi.tile_size;
     const uint32_t tiles_x = (work_w + ts - 1u) / ts;
     const uint32_t tiles_y = (work_h + ts - 1u) / ts;
     const uint32_t total_tiles = tiles_x * tiles_y;
-    const uint64_t fid = (override_fid != UINT64_MAX) ? override_fid : next_frame_id++;
+    const uint64_t fid =
+        (override_fid != UINT64_MAX) ? override_fid : next_frame_id.fetch_add(1u, std::memory_order_relaxed);
 
     // Fast 1-kernel Direct ESM Tracking path (composes with BOTH DenseAprilTag3 and SparseMegakernel keyframes!)
     if (!force_full && config.roi.mode == RoiMode::DirectEsmTracking &&
@@ -1521,7 +1535,7 @@ struct GpuAprilTagDetector::Impl {
       throw std::runtime_error("Metal command buffer failed: " + msg);
     }
 
-    const auto& slot = *slots[sub.slot_idx];
+    const auto& slot = get_slot(sub.slot_idx);
     const auto* c = static_cast<const GpuPipelineCounters*>(slot.counters.contents);
     const auto* gpu_dets = static_cast<const GpuTagDetection*>(slot.detections.contents);
 
@@ -1651,7 +1665,7 @@ struct GpuAprilTagDetector::Impl {
     std::vector<PreparedSparse> prep(K);
     for (size_t k = 0; k < K; ++k) {
       auto& p = prep[k];
-      p.slot = slots[slot_idxs[k]].get();
+      p.slot = &get_slot(slot_idxs[k]);
       p.full_gray_buf = inputs[k].full_gray_buf;
       p.upload_ms = inputs[k].upload_ms;
 
@@ -1659,7 +1673,7 @@ struct GpuAprilTagDetector::Impl {
       uint32_t total_tmm = 0u;
       p.sp = build_sparse_params(inputs[k].width, inputs[k].height, *p.slot, p.num_pols, pyr_bytes, total_tmm);
       p.slot->ensure_sparse_capacity(ctx.device(), p.sp, p.num_pols, pyr_bytes, total_tmm);
-      const uint64_t fid = next_frame_id++;
+      const uint64_t fid = next_frame_id.fetch_add(1u, std::memory_order_relaxed);
       p.params = build_sparse_frame_params(
           *p.slot, p.sp, inputs[k].width, inputs[k].height, inputs[k].stride, fid, inputs[k].camera);
       std::memset(p.slot->counters.contents, 0, sizeof(GpuPipelineCounters));
@@ -1866,7 +1880,7 @@ struct GpuAprilTagDetector::Impl {
 
     for (size_t k = 0; k < K; ++k) {
       auto& p = prep[k];
-      p.slot = slots[slot_idxs[k]].get();
+      p.slot = &get_slot(slot_idxs[k]);
       p.full_gray_buf = inputs[k].full_gray_buf;
       p.upload_ms = inputs[k].upload_ms;
       p.work_w = std::max(1u, static_cast<uint32_t>(std::floor(inputs[k].width / config.quad_decimate)));
@@ -1881,10 +1895,11 @@ struct GpuAprilTagDetector::Impl {
         num_hints = build_roi_hints(*p.slot, inputs[k].width, inputs[k].height, p.tiles_x, p.tiles_y,
                                     std::span<const RoiRect>{}, p.effective_roi_mode);
       } else {
-        // Multi-camera batch: avoid cross-camera temporal hint contamination
-        p.effective_roi_mode = (config.roi.mode == RoiMode::TemporalTracking)
-                                   ? GPU_APRILTAG_ROI_MODE_AUTO_TILE
-                                   : static_cast<uint32_t>(config.roi.mode);
+        // Multi-camera batch: avoid cross-camera temporal/ESM/external hint contamination.
+        // Only Disabled preserves full-frame evaluation; all other modes use AutoTileFilter.
+        p.effective_roi_mode = (config.roi.mode == RoiMode::Disabled)
+                                   ? GPU_APRILTAG_ROI_MODE_DISABLED
+                                   : GPU_APRILTAG_ROI_MODE_AUTO_TILE;
       }
 
       p.need_work_copy = need_work_copy;
@@ -1894,7 +1909,7 @@ struct GpuAprilTagDetector::Impl {
                     (config.quad_decimate <= 1.0f) && (p.work_w >= 1280u) &&
                     ((p.work_w % 4u) == 0u) && ((p.work_h % 4u) == 0u) && ((work_stride % 4u) == 0u);
 
-      const uint64_t fid = next_frame_id++;
+      const uint64_t fid = next_frame_id.fetch_add(1u, std::memory_order_relaxed);
       p.params = build_frame_params(
           *p.slot, inputs[k].width, inputs[k].height, inputs[k].stride,
           p.work_w, p.work_h, work_stride, p.tiles_x, p.tiles_y,
@@ -2551,22 +2566,25 @@ SharedImageBuffer GpuAprilTagDetector::allocate_shared_image(uint32_t width,
 
 void GpuAprilTagDetector::warmup(uint32_t width, uint32_t height) {
   if (width == 0 || height == 0) return;
-  if (impl_->config.pipeline_mode == PipelineMode::SparseMegakernel) {
-    uint32_t num_pols = 1u;
-    size_t pyr_bytes = 0u;
-    uint32_t total_tmm = 0u;
-    const GpuSparseParams sp =
-        impl_->build_sparse_params(width, height, *impl_->slots[0], num_pols, pyr_bytes, total_tmm);
-    for (auto& slot : impl_->slots) {
-      slot->ensure_sparse_capacity(impl_->ctx.device(), sp, num_pols, pyr_bytes, total_tmm);
-    }
-  } else {
-    const uint32_t work_w =
-        std::max(1u, static_cast<uint32_t>(std::floor(width / impl_->config.quad_decimate)));
-    const uint32_t work_h =
-        std::max(1u, static_cast<uint32_t>(std::floor(height / impl_->config.quad_decimate)));
-    for (auto& slot : impl_->slots) {
-      slot->ensure_capacity(impl_->ctx.device(), width, height, work_w, work_h, impl_->config.roi.tile_size);
+  {
+    auto idle_lock = impl_->lock_all_slots_idle();
+    if (impl_->config.pipeline_mode == PipelineMode::SparseMegakernel) {
+      uint32_t num_pols = 1u;
+      size_t pyr_bytes = 0u;
+      uint32_t total_tmm = 0u;
+      const GpuSparseParams sp =
+          impl_->build_sparse_params(width, height, *impl_->slots[0], num_pols, pyr_bytes, total_tmm);
+      for (auto& slot : impl_->slots) {
+        slot->ensure_sparse_capacity(impl_->ctx.device(), sp, num_pols, pyr_bytes, total_tmm);
+      }
+    } else {
+      const uint32_t work_w =
+          std::max(1u, static_cast<uint32_t>(std::floor(width / impl_->config.quad_decimate)));
+      const uint32_t work_h =
+          std::max(1u, static_cast<uint32_t>(std::floor(height / impl_->config.quad_decimate)));
+      for (auto& slot : impl_->slots) {
+        slot->ensure_capacity(impl_->ctx.device(), width, height, work_w, work_h, impl_->config.roi.tile_size);
+      }
     }
   }
   auto dummy = allocate_shared_image(width, height, 64);
@@ -2594,7 +2612,7 @@ DetectionResult GpuAprilTagDetector::detect(const ImageView& image,
       ~SlotGuard() { owner->release_slot(idx); }
     } guard{impl_.get(), slot_idx};
 
-    auto& slot = *impl_->slots[slot_idx];
+    auto& slot = impl_->get_slot(slot_idx);
     if (impl_->config.pipeline_mode != PipelineMode::SparseMegakernel || !external_rois.empty() ||
         impl_->config.capture_debug_buffers) {
       const uint32_t work_w =
@@ -2694,7 +2712,7 @@ std::vector<DetectionResult> GpuAprilTagDetector::detect_batch(
 
     std::vector<Impl::BatchInputDesc> inputs(views.size());
     for (size_t k = 0; k < views.size(); ++k) {
-      auto& slot = *impl_->slots[slot_idxs[k]];
+      auto& slot = impl_->get_slot(slot_idxs[k]);
       if (impl_->config.pipeline_mode != PipelineMode::SparseMegakernel ||
           impl_->config.capture_debug_buffers) {
         const uint32_t work_w =
@@ -2766,6 +2784,7 @@ std::vector<DetectionResult> GpuAprilTagDetector::detect_batch(
 const DetectorConfig& GpuAprilTagDetector::config() const noexcept { return impl_->config; }
 
 void GpuAprilTagDetector::set_roi_config(const RoiConfig& roi_config) {
+  auto idle_lock = impl_->lock_all_slots_idle();
   impl_->config.roi = roi_config;
   if (impl_->config.roi.tile_size == 0) {
     impl_->config.roi.tile_size = GPU_APRILTAG_ROI_TILE_SIZE;
@@ -2784,6 +2803,7 @@ void GpuAprilTagDetector::reset_temporal_roi() {
 }
 
 void GpuAprilTagDetector::add_custom_family(const TagFamilySpec& spec) {
+  auto idle_lock = impl_->lock_all_slots_idle();
   impl_->active_families.push_back(spec);
   impl_->rebuild_family_buffers();
 }
