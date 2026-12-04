@@ -1,0 +1,139 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# Cross-platform pure C++20 FP64 camera model, tag families, and 6-DoF pose engine.
+# Zero external dependencies; builds identically on macOS and Linux.
+cc_library(
+    name = "pose",
+    srcs = [
+        "src/pose_estimator.cpp",
+        "src/tag_families.cpp",
+    ],
+    hdrs = [
+        "include/gpu_apriltags/camera_model.hpp",
+        "include/gpu_apriltags/gpu_types.h",
+        "include/gpu_apriltags/pose.hpp",
+        "include/gpu_apriltags/tag_families.hpp",
+        "include/gpu_apriltags/types.hpp",
+    ],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    strip_include_prefix = "include",
+)
+
+genrule(
+    name = "embedded_shaders_gen",
+    srcs = [
+        "include/gpu_apriltags/gpu_types.h",
+        "scripts/embed_shaders.py",
+    ] + glob(["shaders/*.metal"]),
+    outs = ["src/embedded_shaders.hpp"],
+    cmd = (
+        "ROOT=$$(dirname $$(dirname $$(dirname $(location include/gpu_apriltags/gpu_types.h)))) && " +
+        "python3 $(location scripts/embed_shaders.py) --root \"$$ROOT\" --out $@ --allow-missing"
+    ),
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "embedded_shaders_hdr",
+    hdrs = [":embedded_shaders_gen"],
+    strip_include_prefix = "src",
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "detector_hdr",
+    hdrs = ["include/gpu_apriltags/detector.hpp"],
+    strip_include_prefix = "include",
+    visibility = ["//visibility:private"],
+    deps = [":pose"],
+)
+
+cc_library(
+    name = "metal_internal_hdrs",
+    hdrs = [
+        "src/gpu_workspace.hpp",
+        "src/metal_context.hpp",
+    ],
+    strip_include_prefix = "src",
+    visibility = ["//visibility:private"],
+    deps = [":detector_hdr"],
+)
+
+objc_library(
+    name = "metal_detector",
+    srcs = [
+        "src/detector_metal.mm",
+        "src/gpu_workspace.mm",
+        "src/metal_context.mm",
+    ],
+    copts = [
+        "-std=c++20",
+        "-fobjc-arc",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    sdk_frameworks = [
+        "Foundation",
+        "Metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":detector_hdr",
+        ":embedded_shaders_hdr",
+        ":metal_internal_hdrs",
+        ":pose",
+    ],
+)
+
+# Full Apple Silicon Metal detector + FP64 pose engine.
+cc_library(
+    name = "gpu_apriltags",
+    hdrs = ["include/gpu_apriltags/detector.hpp"],
+    implementation_deps = [":metal_detector"],
+    strip_include_prefix = "include",
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":pose"],
+)
+
+cc_test(
+    name = "test_pose_estimator",
+    size = "small",
+    srcs = ["tests/test_pose_estimator.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    deps = [":pose"],
+)
+
+cc_test(
+    name = "test_realworld",
+    size = "medium",
+    srcs = [
+        "tests/realworld_scene_generator.hpp",
+        "tests/test_realworld.cpp",
+    ],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    defines = ["REALWORLD_WITH_POSE"],
+    includes = ["tests"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":gpu_apriltags"],
+)

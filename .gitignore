@@ -1,4 +1,6 @@
 # Build artifacts
+bazel-*
+MODULE.bazel.lock
 build/
 benchmarks/build/
 experiments/roi_study/roi_bench
