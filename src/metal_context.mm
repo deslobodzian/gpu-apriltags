@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 
@@ -129,6 +130,18 @@ std::string read_file_text(const std::filesystem::path& path) {
   return ss.str();
 }
 
+struct EmbeddedLibraryCache {
+  std::mutex mu;
+  std::unordered_map<uint64_t, std::shared_ptr<const MetalContext::CompiledLibraries>> by_registry_id;
+};
+
+EmbeddedLibraryCache& embedded_library_cache() {
+  // Immortal singleton avoids releasing retained Metal ObjC objects during
+  // static atexit destruction after Metal runtime teardown.
+  static auto* cache = new EmbeddedLibraryCache();
+  return *cache;
+}
+
 }  // namespace
 
 bool MetalContext::is_metal_available() {
@@ -167,11 +180,31 @@ MetalContext::MetalContext(const std::string& shader_dir) {
     if (!queue_) {
       throw std::runtime_error("Failed to create MTLCommandQueue");
     }
-    load_library_and_psos(shader_dir);
+    compiled_ = shader_dir.empty() ? get_or_compile_embedded_libraries(device_)
+                                   : compile_libraries(device_, shader_dir);
   }
 }
 
-void MetalContext::load_library_and_psos(const std::string& shader_dir) {
+std::shared_ptr<const MetalContext::CompiledLibraries>
+MetalContext::get_or_compile_embedded_libraries(id<MTLDevice> device) {
+  auto& cache = embedded_library_cache();
+  const uint64_t reg_id = static_cast<uint64_t>(device.registryID);
+  std::lock_guard<std::mutex> lock(cache.mu);
+  auto it = cache.by_registry_id.find(reg_id);
+  if (it != cache.by_registry_id.end() && it->second && it->second->device == device) {
+    return it->second;
+  }
+  auto built = compile_libraries(device, {});
+  if (built && built->missing_kernels.empty()) {
+    cache.by_registry_id[reg_id] = built;
+  }
+  return built;
+}
+
+std::shared_ptr<const MetalContext::CompiledLibraries>
+MetalContext::compile_libraries(id<MTLDevice> device, const std::string& shader_dir) {
+  auto out = std::make_shared<CompiledLibraries>();
+  out->device = device;
   std::string fast_source;
   std::string safe_source = "#define GPU_APRILTAG_SAFE_MATH 1\n";
   uint64_t source_hash = 0;
@@ -242,8 +275,8 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
 
     NSError* err = nil;
     NSString* ns_src = [NSString stringWithUTF8String:fast_source.c_str()];
-    library_fast_ = [device_ newLibraryWithSource:ns_src options:opts_fast error:&err];
-    if (!library_fast_) {
+    out->library_fast = [device newLibraryWithSource:ns_src options:opts_fast error:&err];
+    if (!out->library_fast) {
       std::string msg = err ? std::string(err.localizedDescription.UTF8String) : "unknown error";
       throw std::runtime_error("Metal MSL 3.2 (Fast) compilation failed:\n" + msg);
     }
@@ -258,8 +291,8 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
 
     NSError* err = nil;
     NSString* ns_src = [NSString stringWithUTF8String:safe_source.c_str()];
-    library_safe_ = [device_ newLibraryWithSource:ns_src options:opts_safe error:&err];
-    if (!library_safe_) {
+    out->library_safe = [device newLibraryWithSource:ns_src options:opts_safe error:&err];
+    if (!out->library_safe) {
       std::string msg = err ? std::string(err.localizedDescription.UTF8String) : "unknown error";
       throw std::runtime_error("Metal MSL 3.2 (Safe) compilation failed:\n" + msg);
     }
@@ -282,10 +315,10 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
       arch_desc.url = archive_url;
     }
     NSError* arch_err = nil;
-    archive = [device_ newBinaryArchiveWithDescriptor:arch_desc error:&arch_err];
+    archive = [device newBinaryArchiveWithDescriptor:arch_desc error:&arch_err];
     if (!archive && arch_desc.url != nil) {
       arch_desc.url = nil;
-      archive = [device_ newBinaryArchiveWithDescriptor:arch_desc error:&arch_err];
+      archive = [device newBinaryArchiveWithDescriptor:arch_desc error:&arch_err];
       archive_dirty = true;
     } else if (archive && arch_desc.url == nil) {
       archive_dirty = true;
@@ -296,7 +329,7 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
     NSString* fn_name = [NSString stringWithUTF8String:name];
     id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
     if (!fn) {
-      missing_kernels_.emplace_back(name);
+      out->missing_kernels.emplace_back(name);
       return;
     }
 
@@ -310,7 +343,7 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
 
     NSError* pso_err = nil;
     id<MTLComputePipelineState> pso =
-        [device_ newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&pso_err];
+        [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&pso_err];
     if (!pso) {
       std::string msg = pso_err ? std::string(pso_err.localizedDescription.UTF8String) : "unknown error";
       throw std::runtime_error(std::string("Failed to create Metal PSO for kernel '") + name + "': " + msg);
@@ -321,14 +354,14 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
       [archive addComputePipelineFunctionsWithDescriptor:desc error:&add_err];
     }
 
-    psos_.emplace(name, pso);
+    out->psos.emplace(name, pso);
   };
 
   for (const char* name : kFastKernelNames) {
-    build_pso(library_fast_, name);
+    build_pso(out->library_fast, name);
   }
   for (const char* name : kSafeKernelNames) {
-    build_pso(library_safe_, name);
+    build_pso(out->library_safe, name);
   }
 
   // Specialized Direct ESM PSOs (pinhole dead-code-eliminates all lens distortion math!).
@@ -336,9 +369,9 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
     MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
     [fcv setConstantValue:&use_dist type:MTLDataTypeBool atIndex:0];
     NSError* fn_err = nil;
-    id<MTLFunction> fn = [library_safe_ newFunctionWithName:@"esm_track_tags" constantValues:fcv error:&fn_err];
+    id<MTLFunction> fn = [out->library_safe newFunctionWithName:@"esm_track_tags" constantValues:fcv error:&fn_err];
     if (!fn) {
-      missing_kernels_.emplace_back(key_name);
+      out->missing_kernels.emplace_back(key_name);
       return;
     }
     MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
@@ -349,7 +382,7 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
     }
     NSError* pso_err = nil;
     id<MTLComputePipelineState> pso =
-        [device_ newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&pso_err];
+        [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&pso_err];
     if (!pso) {
       std::string msg = pso_err ? std::string(pso_err.localizedDescription.UTF8String) : "unknown error";
       throw std::runtime_error(std::string("Failed to create Metal PSO for kernel '") + key_name + "': " + msg);
@@ -358,21 +391,23 @@ void MetalContext::load_library_and_psos(const std::string& shader_dir) {
       NSError* add_err = nil;
       [archive addComputePipelineFunctionsWithDescriptor:desc error:&add_err];
     }
-    psos_.emplace(key_name, pso);
+    out->psos.emplace(key_name, pso);
   };
   build_esm_pso(KernelNames::kEsmTrackTags, true);
   build_esm_pso(KernelNames::kEsmTrackTagsPinhole, false);
 
-  if (archive && archive_dirty && archive_url && !psos_.empty()) {
+  if (archive && archive_dirty && archive_url && !out->psos.empty()) {
     NSError* save_err = nil;
     [archive serializeToURL:archive_url error:&save_err];
     // Ignore serialize failure (e.g. read-only TMPDIR in sandbox).
   }
+  return out;
 }
 
 id<MTLComputePipelineState> MetalContext::pso(const char* name) const noexcept {
-  auto it = psos_.find(name);
-  return (it != psos_.end()) ? it->second : nil;
+  if (!compiled_) return nil;
+  auto it = compiled_->psos.find(name);
+  return (it != compiled_->psos.end()) ? it->second : nil;
 }
 
 id<MTLComputePipelineState> MetalContext::require_pso(const char* name) const {

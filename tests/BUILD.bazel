@@ -85,6 +85,7 @@ cc_test(
         "-Wextra",
         "-Wpedantic",
     ],
+    data = ["//:shader_sources"],
     target_compatible_with = ["@platforms//os:macos"],
     deps = [
         ":apriltag_test_harness",

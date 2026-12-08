@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +67,14 @@ struct KernelNames {
 
 class MetalContext {
  public:
+  struct CompiledLibraries {
+    id<MTLDevice> device = nil;
+    id<MTLLibrary> library_fast = nil;
+    id<MTLLibrary> library_safe = nil;
+    std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
+    std::vector<std::string> missing_kernels;
+  };
+
   explicit MetalContext(const std::string& shader_dir = {});
   ~MetalContext() = default;
 
@@ -80,19 +89,18 @@ class MetalContext {
 
   id<MTLComputePipelineState> pso(const char* name) const noexcept;
   id<MTLComputePipelineState> require_pso(const char* name) const;
-  bool all_pipeline_kernels_ready() const noexcept { return missing_kernels_.empty(); }
-  bool has_safe_math_library() const noexcept { return library_safe_ != nil; }
-  const std::vector<std::string>& missing_kernels() const noexcept { return missing_kernels_; }
+  bool all_pipeline_kernels_ready() const noexcept { return compiled_ && compiled_->missing_kernels.empty(); }
+  bool has_safe_math_library() const noexcept { return compiled_ && compiled_->library_safe != nil; }
+  const std::vector<std::string>& missing_kernels() const noexcept { return compiled_->missing_kernels; }
 
  private:
-  void load_library_and_psos(const std::string& shader_dir);
+  static std::shared_ptr<const CompiledLibraries> compile_libraries(id<MTLDevice> device,
+                                                                    const std::string& shader_dir);
+  static std::shared_ptr<const CompiledLibraries> get_or_compile_embedded_libraries(id<MTLDevice> device);
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
-  id<MTLLibrary> library_fast_ = nil;
-  id<MTLLibrary> library_safe_ = nil;
-  std::unordered_map<std::string, id<MTLComputePipelineState>> psos_;
-  std::vector<std::string> missing_kernels_;
+  std::shared_ptr<const CompiledLibraries> compiled_;
 };
 
 }  // namespace gpu_apriltags::detail

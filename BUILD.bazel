@@ -27,6 +27,13 @@ cc_library(
     strip_include_prefix = "include",
 )
 
+filegroup(
+    name = "shader_sources",
+    srcs = [
+        "include/gpu_apriltags/gpu_types.h",
+    ] + glob(["shaders/*.metal"]),
+)
+
 genrule(
     name = "embedded_shaders_gen",
     srcs = [

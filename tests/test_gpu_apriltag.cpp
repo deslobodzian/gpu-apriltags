@@ -1,7 +1,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -1838,6 +1841,179 @@ void test_phase3_composability(const std::string& shader_dir) {
     }
 }
 
+std::string find_runfiles_shader_dir() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+    candidates.emplace_back("shaders");
+    candidates.emplace_back("external/gpu_apriltags/shaders");
+    candidates.emplace_back("external/gpu_apriltags+/shaders");
+    candidates.emplace_back("../gpu_apriltags/shaders");
+    candidates.emplace_back("../gpu_apriltags+/shaders");
+    if (const char* srcdir = std::getenv("TEST_SRCDIR")) {
+        fs::path root(srcdir);
+        candidates.push_back(root / "_main" / "shaders");
+        candidates.push_back(root / "gpu_apriltags" / "shaders");
+        candidates.push_back(root / "gpu_apriltags+" / "shaders");
+        candidates.push_back(root / "_main" / "external" / "gpu_apriltags" / "shaders");
+        candidates.push_back(root / "_main" / "external" / "gpu_apriltags+" / "shaders");
+    }
+    for (const auto& dir : candidates) {
+        std::error_code ec;
+        if (fs::is_regular_file(dir / "stage0_roi.metal", ec) &&
+            fs::is_regular_file(dir.parent_path() / "include" / "gpu_apriltags" / "gpu_types.h", ec)) {
+            return dir.string();
+        }
+    }
+    return {};
+}
+
+void test_shader_cache_cold_concurrent_and_differential(const std::string& cli_shader_dir) {
+    namespace fs = std::filesystem;
+    std::cout << "\n--- Test 0: Cold Concurrent Embedded Shader Cache, Non-Poisoning, and Differential Parity ---\n";
+
+    // 0a. Failed shader compilation on uncached shader_dir throws and must not poison embedded cache.
+    {
+        const char* tmp_base = std::getenv("TEST_TMPDIR");
+        fs::path bad_root = (tmp_base && tmp_base[0] != '\0')
+                                ? fs::path(tmp_base)
+                                : fs::temp_directory_path();
+        fs::path bad_dir = bad_root / "gpu_apriltags_bad_shader_test";
+        std::error_code ec;
+        fs::remove_all(bad_dir, ec);
+        fs::create_directories(bad_dir, ec);
+        {
+            std::ofstream out(bad_dir / "stage0_roi.metal");
+            out << "#error deliberate metal shader compilation failure\n";
+        }
+        bool threw = false;
+        try {
+            gpu_apriltags::DetectorConfig bad_cfg{};
+            bad_cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+            bad_cfg.shader_dir = bad_dir.string();
+            gpu_apriltags::GpuAprilTagDetector bad_det(bad_cfg);
+            (void)bad_det;
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        fs::remove_all(bad_dir, ec);
+        check(threw, "Failed compile on broken shader_dir throws without crashing");
+    }
+
+    const auto sc0 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Sparse, 9810});
+    const auto sc1 = bench::generate_benchmark_scene({1280, 720, bench::SceneType::Sparse, 9811});
+    const auto sc2 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Challenging, 9812});
+    const std::vector<const bench::TestScene*> scs = {&sc0, &sc1, &sc2};
+
+    // 0b. First use (cold embedded cache) from 4 threads simultaneously + concurrent execution on independent queues.
+    {
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        threads.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t]() {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                try {
+                    gpu_apriltags::DetectorConfig cfg{};
+                    cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+                    cfg.pipeline_mode = (t % 2 == 0)
+                                            ? gpu_apriltags::PipelineMode::DenseAprilTag3
+                                            : gpu_apriltags::PipelineMode::SparseMegakernel;
+                    cfg.roi.mode = gpu_apriltags::RoiMode::AutoTileFilter;
+                    cfg.shader_dir.clear();  // Embedded shaders -> cold shared cache path
+
+                    gpu_apriltags::GpuAprilTagDetector det(cfg);
+                    const auto& sc = *scs[static_cast<size_t>(t % 3)];
+                    auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+                    for (int iter = 0; iter < 4; ++iter) {
+                        const auto r = det.detect(sb);
+                        const auto st = bench::evaluate_detections(
+                            sc.ground_truth, to_bench_dets(r.detections));
+                        if (st.tp != st.gt_count || st.fp != 0) ++failures;
+                    }
+                } catch (...) {
+                    ++failures;
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& th : threads) th.join();
+        check(failures.load() == 0,
+              "Cold first-use concurrent construction + detection across 4 independent embedded detectors -> 0 failures");
+    }
+
+    // 0c. Differential test: cached embedded shader bundle vs uncached disk shader_dir must produce identical detections.
+    {
+        const std::string uncached_dir = cli_shader_dir.empty() ? find_runfiles_shader_dir() : cli_shader_dir;
+        check(!uncached_dir.empty(), "Located shaders/ directory for uncached differential reference");
+        if (!uncached_dir.empty()) {
+            for (gpu_apriltags::PipelineMode mode : {gpu_apriltags::PipelineMode::DenseAprilTag3,
+                                                     gpu_apriltags::PipelineMode::SparseMegakernel}) {
+                gpu_apriltags::DetectorConfig cfg_cached{};
+                cfg_cached.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+                cfg_cached.pipeline_mode = mode;
+                cfg_cached.roi.mode = gpu_apriltags::RoiMode::AutoTileFilter;
+                cfg_cached.shader_dir.clear();
+
+                gpu_apriltags::DetectorConfig cfg_uncached = cfg_cached;
+                cfg_uncached.shader_dir = uncached_dir;
+
+                gpu_apriltags::GpuAprilTagDetector det_cached(cfg_cached);
+                gpu_apriltags::GpuAprilTagDetector det_uncached(cfg_uncached);
+
+                bool identical = true;
+                double max_corner_diff = 0.0;
+                int total_tags = 0;
+                for (const auto* sc : scs) {
+                    auto sb_c = upload_shared(det_cached, sc->image.data(), sc->width, sc->height);
+                    auto sb_u = upload_shared(det_uncached, sc->image.data(), sc->width, sc->height);
+                    auto dc = det_cached.detect(sb_c).detections;
+                    auto du = det_uncached.detect(sb_u).detections;
+                    auto by_id = [](const gpu_apriltags::TagDetection& a,
+                                    const gpu_apriltags::TagDetection& b) {
+                        if (a.id != b.id) return a.id < b.id;
+                        if (a.center[0] != b.center[0]) return a.center[0] < b.center[0];
+                        return a.center[1] < b.center[1];
+                    };
+                    std::sort(dc.begin(), dc.end(), by_id);
+                    std::sort(du.begin(), du.end(), by_id);
+                    if (dc.size() != du.size() || dc.size() != sc->ground_truth.size()) {
+                        identical = false;
+                        break;
+                    }
+                    total_tags += static_cast<int>(dc.size());
+                    for (size_t i = 0; i < dc.size(); ++i) {
+                        if (dc[i].id != du[i].id || dc[i].hamming != du[i].hamming) {
+                            identical = false;
+                            break;
+                        }
+                        for (int c = 0; c < 4; ++c) {
+                            const double dx = static_cast<double>(dc[i].corners[c][0]) -
+                                              static_cast<double>(du[i].corners[c][0]);
+                            const double dy = static_cast<double>(dc[i].corners[c][1]) -
+                                              static_cast<double>(du[i].corners[c][1]);
+                            max_corner_diff = std::max(max_corner_diff, std::hypot(dx, dy));
+                        }
+                    }
+                }
+                std::ostringstream oss;
+                oss << "Differential cached embedded vs uncached shader_dir ("
+                    << (mode == gpu_apriltags::PipelineMode::DenseAprilTag3 ? "Dense" : "Sparse")
+                    << ", tags=" << total_tags << ", max_corner_diff="
+                    << std::fixed << std::setprecision(6) << max_corner_diff << "px)";
+                check(identical && total_tags > 0 && max_corner_diff < 1e-5, oss.str());
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1857,6 +2033,7 @@ int main(int argc, char** argv) {
     std::cout << "=== Metal GPU AprilTag Verification Test Suite ===\n";
     std::cout << "GPU: " << dev.name << " | Apple9=" << (dev.supports_apple9 ? "yes" : "no") << "\n";
 
+    test_shader_cache_cold_concurrent_and_differential(shader_dir);
     test_16_scenes_and_roi_parity(shader_dir);
     test_multi_family_gpu(shader_dir);
     test_edge_cases(shader_dir);
