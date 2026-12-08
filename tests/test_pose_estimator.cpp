@@ -888,6 +888,105 @@ void test_latency_benchmarks() {
   CHECK(us_rig4 < 150.0, "4-camera rig latency unexpectedly slow");
 }
 
+// ============================================================================
+// Test 9: Z-Prior Jacobian Finite-Difference & Field-Frame Position-Yaw Cov
+// ============================================================================
+void test_z_prior_and_position_yaw_covariance_invariance() {
+  std::cout << "=== Test 9: Z-Prior Jacobian FD & Position-Yaw Covariance Invariance ===\n";
+
+  // 1. Finite-difference verification of the solver's left-perturbation z-prior Jacobian:
+  //    T'(xi) = exp(xi^) * T  =>  dt'_z / dxi = [0, 0, 1, +t_y, -t_x, 0]
+  {
+    const SE3 T0{euler_xyz(0.12, -0.18, 0.75), {14.2, -7.6, 0.35}};
+    const Vec6 jz_analytic = detail::z_prior_left_jacobian(T0);
+    const double eps = 1e-7;
+    double max_err = 0.0;
+    for (int k = 0; k < 6; ++k) {
+      Vec6 xp{};
+      Vec6 xm{};
+      xp[static_cast<size_t>(k)] = eps;
+      xm[static_cast<size_t>(k)] = -eps;
+      const double zp = exp_se3(xp).compose(T0).t[2];
+      const double zm = exp_se3(xm).compose(T0).t[2];
+      const double fd = (zp - zm) / (2.0 * eps);
+      max_err = std::max(max_err, std::abs(fd - jz_analytic[static_cast<size_t>(k)]));
+    }
+    CHECK(max_err < 1e-7, "Left-perturbation z-prior Jacobian FD mismatch");
+  }
+
+  // 2. Position invariance of position_yaw_covariance() across field shifts,
+  //    plus Z-prior convergence at far field coordinates.
+  const CameraModel cam = CameraModel::make_pinhole(800.0, 800.0, 640.0, 360.0, 1280, 720);
+  const double tag_size = 0.1651;
+  SE3 T_robot_cam;
+  T_robot_cam.R = {
+      0.0,  0.0,  1.0,
+     -1.0,  0.0,  0.0,
+      0.0, -1.0,  0.0
+  };
+  T_robot_cam.t = {0.25, 0.0, 0.55};
+
+  auto solve_shifted = [&](double shift_x, double shift_y) -> PoseWithCovariance {
+    const double yaw = 0.42;
+    const SE3 T_fr_gt{exp_so3(Vec3{0.0, 0.0, yaw}), {shift_x, shift_y, 0.0}};
+    TagFieldLayout layout;
+    // Place two tags in front of the robot relative to (shift_x, shift_y).
+    const SE3 T_tag1_rel{
+        {0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0},
+        {3.2, -0.5, 0.9}
+    };
+    const SE3 T_tag2_rel{
+        {0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0},
+        {3.4, 0.6, 1.1}
+    };
+    const SE3 T_shift{mat3_identity(), {shift_x, shift_y, 0.0}};
+    layout.add_tag(1, T_shift.compose(T_tag1_rel), tag_size);
+    layout.add_tag(2, T_shift.compose(T_tag2_rel), tag_size);
+
+    const SE3 T_fc_gt = T_fr_gt.compose(T_robot_cam);
+    std::vector<TagObservation> obs;
+    for (int id : {1, 2}) {
+      const SE3 T_ct = T_fc_gt.inverse().compose(layout.find(id)->T_field_tag);
+      obs.push_back(simulate_tag_obs(id, tag_size, T_ct, cam, 0.0));
+    }
+    const ImuPrior prior = ImuPrior::make_planar_floor_heading(
+        yaw, 0.03, 0.02, 0.0, 0.015);
+    return solve_with_imu_prior(obs, layout, cam, T_robot_cam, prior);
+  };
+
+  const PoseWithCovariance p_origin = solve_shifted(0.0, 0.0);
+  const PoseWithCovariance p_field = solve_shifted(15.5, 7.2);
+  const PoseWithCovariance p_far = solve_shifted(-250.0, 180.0);
+  const PoseWithCovariance p_extreme = solve_shifted(5000.0, 5000.0);
+  CHECK(p_origin.valid && p_field.valid && p_far.valid && p_extreme.valid,
+        "Shifted IMU solves failed");
+  CHECK(trans_err_m(p_field.pose.t, {15.5, 7.2, 0.0}) < 1e-4,
+        "Shifted IMU pose inaccurate at (15.5, 7.2)");
+  CHECK(trans_err_m(p_extreme.pose.t, {5000.0, 5000.0, 0.0}) < 1e-3,
+        "Shifted IMU pose inaccurate at (5000, 5000)");
+
+  const Mat3 py_origin = p_origin.position_yaw_covariance();
+  const Mat3 py_field = p_field.position_yaw_covariance();
+  const Mat3 py_far = p_far.position_yaw_covariance();
+  const Mat3 py_extreme = p_extreme.position_yaw_covariance();
+
+  // Raw cov[0] at (-250, 180) is polluted by lever-arm (180^2 * var_yaw),
+  // whereas position_yaw_covariance() must stay invariant (no condition-number collapse)!
+  CHECK(p_far.cov[0] > 10.0 * py_far[0],
+        "Expected raw left-tangent cov[0] to exhibit lever-arm inflation far from origin");
+  for (int i = 0; i < 9; ++i) {
+    CHECK(std::abs(py_origin[static_cast<size_t>(i)] -
+                   py_field[static_cast<size_t>(i)]) < 1e-9,
+          "position_yaw_covariance() not invariant between origin and (15.5, 7.2)");
+    CHECK(std::abs(py_origin[static_cast<size_t>(i)] -
+                   py_far[static_cast<size_t>(i)]) < 1e-8,
+          "position_yaw_covariance() not invariant between origin and (-250, 180)");
+    CHECK(std::abs(py_origin[static_cast<size_t>(i)] -
+                   py_extreme[static_cast<size_t>(i)]) < 1e-6,
+          "position_yaw_covariance() collapsed or drifted at (5000, 5000)");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -899,6 +998,7 @@ int main() {
   test_rolling_shutter();
   test_multi_camera_rig();
   test_latency_benchmarks();
+  test_z_prior_and_position_yaw_covariance_invariance();
 
   std::cout << "\n============================================\n";
   if (g_failures == 0) {

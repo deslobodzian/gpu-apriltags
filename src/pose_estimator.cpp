@@ -1242,14 +1242,14 @@ LmRefineResult refine_robot_pose_lm(const SE3& T_fr_init,
       if (imu.has_z_prior) {
         // e_z = t_fr.z - floor_z_m
         // Under left perturbation T' = exp(xi^) * T:
-        //   t' = t + rho - [t]_x * phi  =>  dt_z / dxi = [0, 0, 1, -t_y, t_x, 0]
+        //   t' = t + rho - [t]_x * phi  =>  dt_z / dxi = [0, 0, 1, +t_y, -t_x, 0]
         const double ez = T_eval.t[2] - imu.floor_z_m;
         const double z_chi2 = imu.z_info * ez * ez;
         robust_cost_out += z_chi2;
         chi2_out += z_chi2;
 
         if (compute_derivs) {
-          const double jz[6] = {0.0, 0.0, 1.0, -T_eval.t[1], T_eval.t[0], 0.0};
+          const Vec6 jz = detail::z_prior_left_jacobian(T_eval);
           for (int i = 0; i < 6; ++i) {
             g_out[i] += imu.z_info * ez * jz[i];
             for (int j = i; j < 6; ++j) {
@@ -1335,32 +1335,25 @@ LmRefineResult refine_robot_pose_lm(const SE3& T_fr_init,
   return out;
 }
 
-// Invert FIM in left-tangent space, applying correlation_slack in a geometrically
-// centered frame shifted by `center_pos` (e.g. tag center in camera frame or robot
-// position in field frame) so kinematic lever-arm coupling Ad(I, center_pos) is
-// preserved while regularizing intrinsic pose correlations!
+// Invert FIM in left-tangent space, applying condition clamping and
+// correlation_slack in a geometrically centered frame shifted by `center_pos`
+// (e.g. tag center in camera frame or robot position in field frame) so large
+// field translations do not inflate FIM condition numbers (O(||t||^4)) while
+// preserving exact kinematic lever-arm coupling Ad(I, center_pos)!
 Mat6 invert_fim_6x6_centered(const Mat6& fim_left,
                              const Vec3& center_pos,
                              double max_condition_number,
                              double min_eigenvalue,
                              double correlation_slack) noexcept {
-  const Mat6 cov_raw = invert_fim_6x6(fim_left, max_condition_number, min_eigenvalue, 0.0);
-  const double slack = std::clamp(correlation_slack, 0.0, 0.99);
-  if (slack <= 0.0) return cov_raw;
-
-  const SE3 T_to_center{mat3_identity(), Vec3{-center_pos[0], -center_pos[1], -center_pos[2]}};
+  // Under left perturbation, xi_left = Ad(T_from_center) * xi_centered, so
+  // F_centered = Ad(T_from_center)^T * F_left * Ad(T_from_center).
+  // Inverting F_centered avoids O(||center_pos||^4) conditioning blow-up.
   const SE3 T_from_center{mat3_identity(), center_pos};
-  const Mat6 Ad_to = adjoint(T_to_center);
   const Mat6 Ad_from = adjoint(T_from_center);
-
-  Mat6 cov_c = mat6_sandwich(Ad_to, cov_raw);
-  const double keep = 1.0 - slack;
-  for (int i = 0; i < 6; ++i) {
-    for (int j = 0; j < 6; ++j) {
-      if (i != j) cov_c[i * 6 + j] *= keep;
-    }
-  }
-  return mat6_sandwich(Ad_from, cov_c);
+  const Mat6 fim_centered = mat6_sandwich(mat6_transpose(Ad_from), fim_left);
+  const Mat6 cov_centered = invert_fim_6x6(
+      fim_centered, max_condition_number, min_eigenvalue, correlation_slack);
+  return mat6_sandwich(Ad_from, cov_centered);
 }
 
 // Evaluate bounded MSAC (truncated quadratic) cost of a candidate camera pose.
@@ -1868,6 +1861,45 @@ PoseWithCovariance PoseWithCovariance::inverse() const noexcept {
   out.recompute_mixture();
   return out;
 }
+
+Mat3 PoseWithCovariance::position_yaw_covariance() const noexcept {
+  const Vec3& t = modes.empty() ? pose.t : mixture_pose.t;
+  // Under left perturbation xi = [rho; phi], delta_t = rho - [t]_x * phi:
+  //   Row 0 (delta_t_x): [1, 0, 0, 0, +t_z, -t_y]
+  //   Row 1 (delta_t_y): [0, 1, 0, -t_z, 0, +t_x]
+  //   Row 2 (delta_yaw): [0, 0, 0, 0, 0, 1]
+  const double J[3][6] = {
+      {1.0, 0.0, 0.0, 0.0, +t[2], -t[1]},
+      {0.0, 1.0, 0.0, -t[2], 0.0, +t[0]},
+      {0.0, 0.0, 0.0, 0.0, 0.0, 1.0},
+  };
+  Mat3 out = mat3_zero();
+  for (int i = 0; i < 3; ++i) {
+    double Jcov[6]{};
+    for (int k = 0; k < 6; ++k) {
+      double s = 0.0;
+      for (int m = 0; m < 6; ++m) {
+        s += J[i][m] * cov[m * 6 + k];
+      }
+      Jcov[k] = s;
+    }
+    for (int j = i; j < 3; ++j) {
+      double s = 0.0;
+      for (int k = 0; k < 6; ++k) {
+        s += Jcov[k] * J[j][k];
+      }
+      out[i * 3 + j] = s;
+      out[j * 3 + i] = s;
+    }
+  }
+  return out;
+}
+
+namespace detail {
+Vec6 z_prior_left_jacobian(const SE3& T) noexcept {
+  return {0.0, 0.0, 1.0, +T.t[1], -T.t[0], 0.0};
+}
+}  // namespace detail
 
 // ============================================================================
 // GyroHistory Ring Buffer Implementation

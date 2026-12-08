@@ -406,6 +406,11 @@ struct PoseWithCovariance {
   // Invert every mode nonlinearly: T_k -> T_k^-1,
   // Sigma_k -> Ad(T_k^-1) * Sigma_k * Ad(T_k^-1)^T, then re-moment-match.
   PoseWithCovariance inverse() const noexcept;
+
+  // Project 6x6 left-tangent covariance [dt_x, dt_y, dt_z, dr_x, dr_y, dr_z]
+  // to field-frame (x, y, yaw) 3x3 covariance J * cov * J^T where J extracts
+  // rows (0, 1, 5) of [I_3, -[t]_x; 0, I_3] (invariant to field translation).
+  Mat3 position_yaw_covariance() const noexcept;
 };
 
 // Known 3D layout of AprilTags in a fixed field / world coordinate frame.
@@ -747,5 +752,10 @@ PoseWithCovariance solve_multi_camera(const std::vector<TagObservation>& observa
                                       const TagFieldLayout& layout,
                                       const CameraRig& rig,
                                       const MultiCameraOptions& opts = {});
+
+namespace detail {
+// Left-perturbation Jacobian dt'_z / dxi for T'(xi) = exp(xi^) * T.
+Vec6 z_prior_left_jacobian(const SE3& T) noexcept;
+}  // namespace detail
 
 }  // namespace gpu_apriltags
