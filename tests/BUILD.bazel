@@ -13,7 +13,7 @@ cc_library(
         "verify_metrics.hpp",
     ],
     copts = [
-        "-std=c++20",
+        "-std=c++23",
         "-Wall",
         "-Wextra",
         "-Wpedantic",
@@ -33,7 +33,7 @@ cc_test(
     size = "small",
     srcs = ["test_pose_estimator.cpp"],
     copts = [
-        "-std=c++20",
+        "-std=c++23",
         "-Wall",
         "-Wextra",
         "-Wpedantic",
@@ -46,7 +46,7 @@ cc_test(
     size = "small",
     srcs = ["test_cpu_reference.cpp"],
     copts = [
-        "-std=c++20",
+        "-std=c++23",
         "-Wall",
         "-Wextra",
         "-Wpedantic",
@@ -62,7 +62,7 @@ cc_test(
     size = "medium",
     srcs = ["test_realworld.cpp"],
     copts = [
-        "-std=c++20",
+        "-std=c++23",
         "-Wall",
         "-Wextra",
         "-Wpedantic",
@@ -80,7 +80,7 @@ cc_test(
     size = "medium",
     srcs = ["test_gpu_apriltag.cpp"],
     copts = [
-        "-std=c++20",
+        "-std=c++23",
         "-Wall",
         "-Wextra",
         "-Wpedantic",

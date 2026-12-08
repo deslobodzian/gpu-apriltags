@@ -5,16 +5,16 @@
 //
 // Build modes:
 //   1. Standalone scene-generator verification (zero repo build dependencies):
-//      clang++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -DREALWORLD_STANDALONE \
+//      clang++ -std=c++23 -O2 -Wall -Wextra -Wpedantic -DREALWORLD_STANDALONE \
 //        -Itests tests/test_realworld.cpp -o build_realworld/test_realworld_standalone
 //
 //   2. Full GPU detector stress test (links build/libgpu_apriltags.a):
-//      clang++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
+//      clang++ -std=c++23 -O2 -Wall -Wextra -Wpedantic \
 //        -Iinclude -Itests tests/test_realworld.cpp build/libgpu_apriltags.a \
 //        -framework Metal -framework Foundation -o build_realworld/test_realworld_gpu
 //
 //   3. Full GPU detector + Pose Engine end-to-end stress test:
-//      clang++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -DREALWORLD_WITH_POSE \
+//      clang++ -std=c++23 -O2 -Wall -Wextra -Wpedantic -DREALWORLD_WITH_POSE \
 //        -Iinclude -Itests tests/test_realworld.cpp src/pose_estimator.cpp \
 //        build/libgpu_apriltags.a -framework Metal -framework Foundation \
 //        -o build_realworld/test_realworld_e2e

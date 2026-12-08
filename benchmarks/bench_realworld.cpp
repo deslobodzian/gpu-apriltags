@@ -14,16 +14,16 @@
 //
 // Build modes:
 //   1. Standalone catalog / dry-run check (zero link deps):
-//      clang++ -std=c++20 -O3 -Wall -Wextra -Wpedantic -DREALWORLD_STANDALONE \
+//      clang++ -std=c++23 -O3 -Wall -Wextra -Wpedantic -DREALWORLD_STANDALONE \
 //        -Itests benchmarks/bench_realworld.cpp -o build_realworld/bench_realworld_dryrun
 //
 //   2. Full GPU Metal real-world benchmark:
-//      clang++ -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wpedantic \
+//      clang++ -std=c++23 -O3 -DNDEBUG -Wall -Wextra -Wpedantic \
 //        -Iinclude -Itests benchmarks/bench_realworld.cpp build/libgpu_apriltags.a \
 //        -framework Metal -framework Foundation -o build_realworld/bench_realworld
 //
 //   3. Full GPU Metal + FP64 Pose Engine benchmark (add -DREALWORLD_WITH_POSE):
-//      clang++ -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -DREALWORLD_WITH_POSE \
+//      clang++ -std=c++23 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -DREALWORLD_WITH_POSE \
 //        -Iinclude -Itests benchmarks/bench_realworld.cpp src/pose_estimator.cpp \
 //        build/libgpu_apriltags.a -framework Metal -framework Foundation \
 //        -o build_realworld/bench_realworld_pose
