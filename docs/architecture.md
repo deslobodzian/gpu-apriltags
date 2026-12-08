@@ -29,8 +29,8 @@ Measured directly on the target development machine via `sysctl`, `system_profil
    - Because Command Line Tools machines lack the offline `xcrun metal` CLI, shaders in `shaders/*.metal` are compiled at detector startup via `[MTLDevice newLibraryWithSource:options:error:]` (`MTLLanguageVersion3_2`, `MTLMathModeFast`).
    - A tiny Python build script (`scripts/embed_shaders.py`) embeds `include/gpu_apriltags/gpu_types.h` and `shaders/*.metal` into a generated C++ header (`generated/embedded_shaders.hpp`) so binaries work standalone from any working directory (while `DetectorConfig::shader_dir` allows hot-reloading `.metal` files during development).
    - Compiled PSOs are persisted in an `MTLBinaryArchive` cache (under `$TMPDIR/gpu_apriltags_cache.metallib`) so subsequent runs skip MSL compilation in <1 ms. If `xcrun metal` is detected at build time, CMake can optionally precompile a `.metallib` as well.
-3. **Dual Build System (`CMakeLists.txt` + Zero-Dependency `Makefile`):**
-   - Provide `CMakeLists.txt` for standard C++ consumers **and** a clean top-level `Makefile` invoking `/usr/bin/clang++` + `/usr/bin/python3` so every developer and benchmark runs immediately without installing extra build tools.
+3. **Single Bazel (Bzlmod) Build System (`MODULE.bazel` + `BUILD.bazel`):**
+   - One build graph across the cross-platform pure-C++20 `:pose` library, Apple Silicon Metal `:gpu_apriltags` detector, `//examples`, `//tests`, `//benchmarks`, and `//experiments/roi_study` (with `@platforms//os:macos` constraints so Linux builds and tests all non-Metal targets cleanly).
 
 ---
 
@@ -53,8 +53,8 @@ Measured directly on the target development machine via `sysctl`, `system_profil
 
 ```text
 gpu-apriltags/
-├── CMakeLists.txt                       # Standard CMake build (optional when cmake available)
-├── Makefile                             # Zero-dependency macOS build (clang++ + python3)
+├── MODULE.bazel                         # Bazel Bzlmod module definition
+├── BUILD.bazel                          # Root :pose and :gpu_apriltags targets
 ├── docs/
 │   ├── architecture.md                  # [Owned by researcher] This document
 │   └── roi_preprocessing.md             # [Owned by roi-explorer] ROI filter math & microbenchmarks
@@ -95,7 +95,7 @@ gpu-apriltags/
 
 | Worker Role | Exclusive Files Owned | Dependencies |
 | :--- | :--- | :--- |
-| **`runtime-dev`** | `Makefile`, `CMakeLists.txt`, `scripts/embed_shaders.py`, `src/tag_families.cpp`, `src/metal_context.*`, `src/gpu_workspace.*`, `src/detector_metal.mm` | `include/gpu_apriltags/*` |
+| **`runtime-dev`** | `MODULE.bazel`, `BUILD.bazel`, `scripts/embed_shaders.py`, `src/tag_families.cpp`, `src/metal_context.*`, `src/gpu_workspace.*`, `src/detector_metal.mm` | `include/gpu_apriltags/*` |
 | **`shader-front`** | `shaders/common_utils.metal`, `shaders/stage0_roi.metal`, `shaders/stage1_threshold.metal`, `shaders/stage2_ccl.metal` | `include/gpu_apriltags/gpu_types.h`, `docs/roi_preprocessing.md` |
 | **`shader-mid`** | `shaders/stage3_edges_sort.metal`, `shaders/stage4_quad_fit.metal` | `include/gpu_apriltags/gpu_types.h` |
 | **`shader-back`** | `shaders/stage5_refine_edges.metal`, `shaders/stage6_decode_nms.metal` | `include/gpu_apriltags/gpu_types.h` |

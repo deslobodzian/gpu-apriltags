@@ -217,10 +217,8 @@ All parameters map directly to `GpuFrameParams` / `DetectorConfig`:
 
 ## 6. Reproducing the Standalone Prototype Benchmarks
 
-The standalone prototype lives in `experiments/roi_study/` (`scene_gen.hpp`, `roi_shaders.metal`, `roi_bench.mm`, `Makefile`) and requires only macOS Command Line Tools (no Xcode CLI required; MSL compiles at runtime via `Metal.framework`):
+The standalone prototype lives in `experiments/roi_study/` (`scene_gen.hpp`, `roi_shaders.metal`, `roi_bench.mm`, `BUILD.bazel`) and requires only macOS Command Line Tools and Bazel (no Xcode CLI required; MSL compiles at runtime via `Metal.framework`):
 
 ```bash
-cd experiments/roi_study
-make
-./roi_bench roi_shaders.metal
+bazel run //experiments/roi_study:roi_bench
 ```

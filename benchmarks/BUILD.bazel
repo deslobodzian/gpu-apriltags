@@ -1,0 +1,164 @@
+"""CPU baseline, Apple Metal GPU, real-world, and optional NAPA comparison benchmarks."""
+
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "bench_common",
+    hdrs = ["bench_common.hpp"],
+    includes = ["."],
+    deps = ["//tests:apriltag_test_harness"],
+)
+
+cc_binary(
+    name = "bench_cpu_apriltag",
+    srcs = ["bench_cpu_apriltag.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    deps = [
+        ":bench_common",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
+
+cc_binary(
+    name = "bench_gpu_apriltag",
+    srcs = ["bench_gpu_apriltag.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    data = ["cpu_baseline_results.csv"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":bench_common",
+        "//:gpu_apriltags",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
+
+cc_binary(
+    name = "bench_realworld",
+    srcs = ["bench_realworld.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    defines = ["REALWORLD_WITH_POSE"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        "//:gpu_apriltags",
+        "//tests:realworld_scene_generator",
+    ],
+)
+
+cc_binary(
+    name = "stage_dump",
+    srcs = ["stage_dump.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        "//:gpu_apriltags",
+        "//tests:apriltag_test_harness",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
+
+# Optional NAPA comparison targets (GPL-3.0-only, fetched on demand into git-ignored
+# benchmarks/build/napa via `scripts/fetch_napa.sh` and never committed to this repo).
+# Marked manual so `bazel build //...` stays 100% offline and GPL-free by default.
+cc_library(
+    name = "napa_core",
+    # buildifier: disable=constant-glob -- optional GPL file fetched on demand via scripts/fetch_napa.sh
+    srcs = glob(
+        ["build/napa/src/napa_vision/_native/napa_core.c"],
+        allow_empty = True,
+    ),
+    hdrs = glob(
+        ["build/napa/src/napa_vision/_native/*.h"],
+        allow_empty = True,
+    ),
+    copts = [
+        "-O3",
+        "-std=c99",
+        "-fvisibility=hidden",
+        "-fno-wrapv",
+    ],
+    includes = ["build/napa/src/napa_vision/_native"],
+    linkopts = ["-lpthread"],
+    tags = ["manual"],
+)
+
+cc_binary(
+    name = "bench_vs_napa",
+    srcs = ["bench_vs_napa.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":bench_common",
+        ":napa_core",
+        "//:gpu_apriltags",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
+
+cc_binary(
+    name = "stage_dump_napa",
+    srcs = ["stage_dump.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    defines = ["HAVE_NAPA"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":napa_core",
+        "//:gpu_apriltags",
+        "//tests:apriltag_test_harness",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
+
+cc_binary(
+    name = "dump_vs_napa_media",
+    srcs = ["dump_vs_napa_media.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":bench_common",
+        ":napa_core",
+        "//:gpu_apriltags",
+        "//tests:realworld_scene_generator",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)

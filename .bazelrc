@@ -1,4 +1,6 @@
 common --enable_bzlmod
+build --enable_platform_specific_config
 build --cxxopt=-std=c++20
 build --copt=-O3
 build --experimental_cc_implementation_deps
+build:macos --macos_minimum_os=15.0 --host_macos_minimum_os=15.0

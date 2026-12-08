@@ -3,7 +3,6 @@ bazel-*
 MODULE.bazel.lock
 build/
 benchmarks/build/
-experiments/roi_study/roi_bench
 *.o
 *.a
 *.dylib
@@ -11,13 +10,6 @@ experiments/roi_study/roi_bench
 *.air
 *.metallib
 *.dSYM/
-
-# CMake
-CMakeCache.txt
-CMakeFiles/
-cmake_install.cmake
-CTestTestfile.cmake
-Testing/
 compile_commands.json
 
 # Python

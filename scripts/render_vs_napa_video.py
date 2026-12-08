@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Render the Phase 0-3 gpu-apriltags vs NAPA showcase (MP4 + optimized GIF).
 
-    make -C benchmarks -j8 build/dump_vs_napa_media
+    ./scripts/fetch_napa.sh
     mkdir -p /tmp/gpu_vs_napa_dump
-    ./benchmarks/build/dump_vs_napa_media /tmp/gpu_vs_napa_dump
+    bazel run //benchmarks:dump_vs_napa_media -- /tmp/gpu_vs_napa_dump
     python3 scripts/render_vs_napa_video.py /tmp/gpu_vs_napa_dump docs/media [--keyframes /tmp/kf]
 
 Matches the editorial dark palette and Helvetica Neue typography of

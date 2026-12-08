@@ -1,5 +1,4 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 
 package(default_visibility = ["//visibility:public"])
@@ -106,34 +105,16 @@ cc_library(
     deps = [":pose"],
 )
 
-cc_test(
+# Backward-compatible root test_suites for downstream consumers (e.g. @gpu_apriltags//:test_pose_estimator).
+# Marked manual so `bazel test //...` runs each test once under //tests:*.
+test_suite(
     name = "test_pose_estimator",
-    size = "small",
-    srcs = ["tests/test_pose_estimator.cpp"],
-    copts = [
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Wpedantic",
-    ],
-    deps = [":pose"],
+    tags = ["manual"],
+    tests = ["//tests:test_pose_estimator"],
 )
 
-cc_test(
+test_suite(
     name = "test_realworld",
-    size = "medium",
-    srcs = [
-        "tests/realworld_scene_generator.hpp",
-        "tests/test_realworld.cpp",
-    ],
-    copts = [
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Wpedantic",
-    ],
-    defines = ["REALWORLD_WITH_POSE"],
-    includes = ["tests"],
-    target_compatible_with = ["@platforms//os:macos"],
-    deps = [":gpu_apriltags"],
+    tags = ["manual"],
+    tests = ["//tests:test_realworld"],
 )

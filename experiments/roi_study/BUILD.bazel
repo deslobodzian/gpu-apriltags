@@ -1,0 +1,35 @@
+"""Standalone Metal ROI preprocessing benchmark study."""
+
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["roi_shaders.metal"])
+
+objc_library(
+    name = "roi_bench_lib",
+    srcs = ["roi_bench.mm"],
+    hdrs = ["scene_gen.hpp"],
+    copts = [
+        "-std=c++20",
+        "-fobjc-arc",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+    ],
+    sdk_frameworks = [
+        "Foundation",
+        "Metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "roi_bench",
+    args = ["$(location :roi_shaders.metal)"],
+    data = ["roi_shaders.metal"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":roi_bench_lib"],
+)

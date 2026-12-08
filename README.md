@@ -125,30 +125,31 @@ Compiled cleanly into `libgpu_apriltags.a` with **zero Metal or external depende
 
 ## 4. Build, Test & Benchmark Commands
 
-Requires macOS on Apple Silicon with Command Line Tools (`clang++`, `make`, `python3`; `CMakeLists.txt` is also maintained for CMake 3.20+).
+Uses **Bazel (Bzlmod)** (`.bazelversion` = `8.6.0`). Cross-platform pose & CPU reference targets build and test on both Linux and macOS; Apple Metal GPU targets require macOS on Apple Silicon with Command Line Tools (`clang++`, `python3`, `bazel`).
 
 ```bash
-# Build static library (build/libgpu_apriltags.a) — embeds all Metal shaders + FP64 pose engine
-make -j8
+# Build all compatible libraries, examples, tests, and benchmarks
+bazel build //...
 
-# Build and run the minimal pure-C++20 example (examples/basic_detect.cpp)
-make example && ./build/basic_detect
+# Build and run the minimal pure-C++20 example (macOS Apple Silicon)
+bazel run //examples:basic_detect
 
-# Build & run ALL 4 test suites end-to-end (189 checks, 0 warnings):
-#   - test_pose_estimator (8/8 pure C++20 FP64 pose suites)
-#   - test_realworld      (51/51 E2E GPU detector + pose stress suite)
-#   - test_cpu_reference  (29/29 official AprilTag 3 reference tests)
-#   - test_gpu_apriltag   (101/101 GPU Dense, Sparse, ESM, Photometric, Batch & Composability tests)
-make test-all
+# Build & run ALL test suites end-to-end:
+#   - //tests:test_pose_estimator (pure C++20 FP64 pose suites; Linux + macOS)
+#   - //tests:test_cpu_reference  (official AprilTag 3 reference tests; Linux + macOS)
+#   - //tests:test_realworld      (E2E GPU detector + pose stress suite; macOS Metal)
+#   - //tests:test_gpu_apriltag   (GPU Dense, Sparse, ESM, Photometric, Batch tests; macOS Metal)
+bazel test //...
 
-# Run the real-world stress benchmark (distortion A/B, photometric A/B, 4-cam batch rig, pose accuracy)
-make -C benchmarks -j8 build/bench_realworld
-./benchmarks/build/bench_realworld --ab-distortion
-./benchmarks/build/bench_realworld --ab-photometric
+# Run CPU baseline and Metal GPU benchmarks
+bazel run //benchmarks:bench_cpu_apriltag
+bazel run //benchmarks:bench_gpu_apriltag
+bazel run //benchmarks:bench_realworld -- --ab-distortion
+bazel run //benchmarks:bench_realworld -- --ab-photometric
 
 # Run head-to-head benchmark vs NAPA & AprilTag 3 (fetches GPL-3.0 NAPA into git-ignored benchmarks/build/napa)
-make -C benchmarks -j8 bench-napa
-./benchmarks/build/bench_vs_napa --no-cpu
+./scripts/fetch_napa.sh
+bazel run //benchmarks:bench_vs_napa -- --no-cpu
 ```
 
 ---

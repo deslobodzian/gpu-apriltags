@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Render the stage-by-stage pipeline video (GIF + MP4) from a stage dump.
 
-    make -C benchmarks build/stage_dump
-    mkdir -p benchmarks/build/stage_dump_out
-    benchmarks/build/stage_dump benchmarks/build/stage_dump_out
-    python3 scripts/render_pipeline_video.py benchmarks/build/stage_dump_out docs/media [--stills]
+    mkdir -p /tmp/stage_dump_out
+    bazel run //benchmarks:stage_dump -- /tmp/stage_dump_out
+    python3 scripts/render_pipeline_video.py /tmp/stage_dump_out docs/media [--stills]
 
 Needs Pillow and NumPy; the MP4 additionally needs imageio-ffmpeg (or ffmpeg on
 PATH) and is skipped without it. Every image shown is a real intermediate buffer

@@ -1,0 +1,94 @@
+"""Unit, reference, Metal GPU, and real-world stress tests for gpu-apriltags."""
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "apriltag_test_harness",
+    srcs = ["scene_generator.cpp"],
+    hdrs = [
+        "scene_generator.hpp",
+        "verify_metrics.hpp",
+    ],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    includes = ["."],
+    deps = ["//third_party:apriltag_cpu_ref"],
+)
+
+cc_library(
+    name = "realworld_scene_generator",
+    hdrs = ["realworld_scene_generator.hpp"],
+    includes = ["."],
+)
+
+cc_test(
+    name = "test_pose_estimator",
+    size = "small",
+    srcs = ["test_pose_estimator.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    deps = ["//:pose"],
+)
+
+cc_test(
+    name = "test_cpu_reference",
+    size = "small",
+    srcs = ["test_cpu_reference.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    deps = [
+        ":apriltag_test_harness",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
+
+cc_test(
+    name = "test_realworld",
+    size = "medium",
+    srcs = ["test_realworld.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    defines = ["REALWORLD_WITH_POSE"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":realworld_scene_generator",
+        "//:gpu_apriltags",
+    ],
+)
+
+cc_test(
+    name = "test_gpu_apriltag",
+    size = "medium",
+    srcs = ["test_gpu_apriltag.cpp"],
+    copts = [
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":apriltag_test_harness",
+        "//:gpu_apriltags",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
