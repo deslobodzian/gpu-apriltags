@@ -172,11 +172,17 @@ id<MTLBuffer> GpuFrameSlot::prepare_input_buffer(id<MTLDevice> device,
   const size_t total_bytes = static_cast<size_t>(src_stride) * static_cast<size_t>(view.height);
 
   // Zero-copy fast path when caller passes page-aligned memory on Apple Silicon Unified Memory.
+  // Callers with non-page-multiple frame sizes (e.g. 1280x720 = 921,600 B on 16 KiB pages)
+  // can pass the page-rounded allocation capacity in view.backing_bytes (>= total_bytes).
   static const size_t kPageSize = static_cast<size_t>(getpagesize());
   const uintptr_t addr = reinterpret_cast<uintptr_t>(view.data);
-  if ((addr % kPageSize == 0) && (total_bytes % kPageSize == 0)) {
+  const bool backing_ok = (view.backing_bytes == 0u) || (view.backing_bytes >= total_bytes);
+  const size_t wrap_bytes =
+      (view.backing_bytes >= total_bytes) ? view.backing_bytes : total_bytes;
+  if (backing_ok && (total_bytes > 0u) && (addr % kPageSize == 0u) &&
+      (wrap_bytes >= total_bytes) && (wrap_bytes % kPageSize == 0u)) {
     id<MTLBuffer> nocopy = [device newBufferWithBytesNoCopy:const_cast<uint8_t*>(view.data)
-                                                     length:total_bytes
+                                                     length:wrap_bytes
                                                     options:MTLResourceStorageModeShared
                                                 deallocator:nil];
     if (nocopy) {

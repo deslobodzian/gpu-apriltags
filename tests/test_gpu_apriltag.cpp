@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
@@ -2357,6 +2358,94 @@ int main(int argc, char** argv) {
                     << " rej=" << std::fixed << std::setprecision(1) << (rej * 100.0f) << "%";
                 check(res.stats.total_tiles > 0u && res.stats.active_tiles <= res.stats.total_tiles &&
                       rej >= 0.0f && rej <= 1.0f, oss.str());
+            }
+        }
+
+        // 9d. Zero-copy page-aligned ImageView::backing_bytes on non-page-multiple 1280x720 +
+        //     detect_batch + safe fallback on unaligned/undersized backing_bytes
+        {
+            const size_t page_size = static_cast<size_t>(getpagesize());
+            const auto sc_720p = bench::generate_benchmark_scene({1280, 720, bench::SceneType::Sparse, 9930});
+            const size_t total_720p = static_cast<size_t>(sc_720p.width) * static_cast<size_t>(sc_720p.height);
+            const size_t backing_720p = ((total_720p + page_size - 1u) / page_size) * page_size;
+
+            void* raw_720p = nullptr;
+            const int rc_720p = posix_memalign(&raw_720p, page_size, backing_720p);
+            check(rc_720p == 0 && raw_720p != nullptr, "posix_memalign 1280x720 page-rounded buffer");
+            if (rc_720p == 0 && raw_720p != nullptr) {
+                std::unique_ptr<void, decltype(&std::free)> aligned_guard(raw_720p, &std::free);
+                auto* aligned_720p = static_cast<uint8_t*>(raw_720p);
+                std::memcpy(aligned_720p, sc_720p.image.data(), total_720p);
+                if (backing_720p > total_720p) {
+                    std::memset(aligned_720p + total_720p, 0, backing_720p - total_720p);
+                }
+
+                // Also test a page-multiple frame (1024x512 = 524,288 B) with undersized backing_bytes
+                // to verify explicit backing_bytes < total_bytes safely falls back to staging copy.
+                const auto sc_pm = bench::generate_benchmark_scene({1024, 512, bench::SceneType::Sparse, 9931});
+                const size_t total_pm = static_cast<size_t>(sc_pm.width) * static_cast<size_t>(sc_pm.height);
+                const size_t backing_pm = ((total_pm + page_size - 1u) / page_size) * page_size;
+                void* raw_pm = nullptr;
+                const int rc_pm = posix_memalign(&raw_pm, page_size, backing_pm);
+                check(rc_pm == 0 && raw_pm != nullptr, "posix_memalign 1024x512 buffer");
+                std::unique_ptr<void, decltype(&std::free)> pm_guard(raw_pm, &std::free);
+                auto* aligned_pm = static_cast<uint8_t*>(raw_pm);
+                if (aligned_pm) {
+                    std::memcpy(aligned_pm, sc_pm.image.data(), total_pm);
+                }
+
+                for (auto pmode : {gpu_apriltags::PipelineMode::DenseAprilTag3,
+                                   gpu_apriltags::PipelineMode::SparseMegakernel}) {
+                    gpu_apriltags::DetectorConfig cfg{};
+                    cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+                    cfg.pipeline_mode = pmode;
+                    cfg.min_tag_px = 22;
+                    cfg.shader_dir = sdir;
+                    gpu_apriltags::GpuAprilTagDetector det(cfg);
+
+                    gpu_apriltags::ImageView unaligned_view{sc_720p.image.data(), 1280, 720, 1280, 0};
+                    gpu_apriltags::ImageView zerocopy_view{aligned_720p, 1280, 720, 1280, backing_720p};
+                    gpu_apriltags::ImageView bad_align_view{aligned_720p, 1280, 720, 1280, total_720p + 123u};
+                    gpu_apriltags::ImageView undersized_view{aligned_720p, 1280, 720, 1280, page_size};
+
+                    const auto r_ref = det.detect(unaligned_view);
+                    const auto r_zc = det.detect(zerocopy_view);
+                    const auto r_ba = det.detect(bad_align_view);
+                    const auto r_us = det.detect(undersized_view);
+                    const auto r_batch = det.detect_batch(
+                        std::vector<gpu_apriltags::ImageView>{zerocopy_view, unaligned_view});
+
+                    auto matches_ref = [&](const gpu_apriltags::DetectionResult& cand) {
+                        const auto dref = to_bench_dets(r_ref.detections);
+                        const auto dcand = to_bench_dets(cand.detections);
+                        if (dref.empty() || dref.size() != dcand.size()) return false;
+                        int matched = 0;
+                        const double diff = rms_corner_diff_vs_cpu(dref, dcand, matched);
+                        return matched == static_cast<int>(dref.size()) && diff < 1e-4;
+                    };
+
+                    const auto st_ref = bench::evaluate_detections(
+                        sc_720p.ground_truth, to_bench_dets(r_ref.detections));
+                    bool pm_ok = true;
+                    if (aligned_pm) {
+                        gpu_apriltags::ImageView pm_undersized{aligned_pm, 1024, 512, 1024, page_size};
+                        const auto r_pm = det.detect(pm_undersized);
+                        const auto st_pm = bench::evaluate_detections(
+                            sc_pm.ground_truth, to_bench_dets(r_pm.detections));
+                        pm_ok = (st_pm.tp == st_pm.gt_count && st_pm.fp == 0);
+                    }
+
+                    std::ostringstream oss;
+                    oss << "Zero-copy backing_bytes 1280x720 (mode="
+                        << (pmode == gpu_apriltags::PipelineMode::DenseAprilTag3 ? "Dense" : "Sparse")
+                        << ", page=" << page_size << ", backing=" << backing_720p
+                        << ") -> TP=" << st_ref.tp << "/" << st_ref.gt_count;
+                    check(st_ref.tp == st_ref.gt_count && st_ref.fp == 0 &&
+                          matches_ref(r_zc) && matches_ref(r_ba) && matches_ref(r_us) &&
+                          r_batch.size() == 2 && matches_ref(r_batch[0]) && matches_ref(r_batch[1]) &&
+                          pm_ok,
+                          oss.str());
+                }
             }
         }
     };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -118,6 +119,11 @@ struct ImageView {
   uint32_t height = 0;
   // Row stride in bytes. 0 means tightly packed (stride == width).
   uint32_t stride = 0;
+  // Optional total allocation size in bytes backing `data`. When `data` is
+  // page-aligned and backed by a page-rounded allocation with
+  // `backing_bytes >= height * effective_stride()`, Metal wraps it zero-copy
+  // via `newBufferWithBytesNoCopy`. 0 preserves legacy exact-size check.
+  size_t backing_bytes = 0;
 
   uint32_t effective_stride() const noexcept {
     return (stride == 0) ? width : stride;
