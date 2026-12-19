@@ -881,11 +881,27 @@ void test_latency_benchmarks() {
   });
 
   (void)sink;
-  CHECK(us_single_pin < 50.0, "Single-tag pinhole latency exceeded 50 us");
-  CHECK(us_single_bc < 50.0, "Single-tag Brown-Conrady latency exceeded 50 us");
-  CHECK(us_imu < 50.0, "Single-tag IMU MAP latency exceeded 50 us");
-  CHECK(us_multi < 50.0, "Multi-tag 4-tag latency exceeded 50 us");
-  CHECK(us_rig4 < 150.0, "4-camera rig latency unexpectedly slow");
+  // Uninstrumented builds enforce strict real-time latency ceilings; sanitizer
+  // builds (-O1 + ASan/TSan instrumentation) scale the budget explicitly.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  constexpr double kSanitizerLatencyScale = 25.0;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer)
+  constexpr double kSanitizerLatencyScale = 25.0;
+#else
+  constexpr double kSanitizerLatencyScale = 1.0;
+#endif
+#else
+  constexpr double kSanitizerLatencyScale = 1.0;
+#endif
+  constexpr double kMaxSingleOrMultiTagLatencyUs = 50.0 * kSanitizerLatencyScale;
+  constexpr double kMaxFourCameraRigLatencyUs = 150.0 * kSanitizerLatencyScale;
+  CHECK(us_single_pin < kMaxSingleOrMultiTagLatencyUs, "Single-tag pinhole latency exceeded ceiling");
+  CHECK(us_single_bc < kMaxSingleOrMultiTagLatencyUs, "Single-tag Brown-Conrady latency exceeded ceiling");
+  CHECK(us_imu < kMaxSingleOrMultiTagLatencyUs, "Single-tag IMU MAP latency exceeded ceiling");
+  CHECK(us_multi < kMaxSingleOrMultiTagLatencyUs, "Multi-tag 4-tag latency exceeded ceiling");
+  CHECK(us_rig4 < kMaxFourCameraRigLatencyUs, "4-camera rig latency unexpectedly slow");
 }
 
 // ============================================================================

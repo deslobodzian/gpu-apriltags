@@ -1904,8 +1904,33 @@ void test_shader_cache_cold_concurrent_and_differential(const std::string& cli_s
     const auto sc2 = bench::generate_benchmark_scene({640, 480, bench::SceneType::Challenging, 9812});
     const std::vector<const bench::TestScene*> scs = {&sc0, &sc1, &sc2};
 
-    // 0b. First use (cold embedded cache) from 4 threads simultaneously + concurrent execution on independent queues.
+    // 0b. First use (cold embedded cache) from 4 threads simultaneously + concurrent execution on independent queues,
+    //     also verifying GPU_APRILTAGS_CACHE_DIR persists the embedded .metallib atomically with zero .tmp.* leftovers.
     {
+        const char* tmp_base = std::getenv("TEST_TMPDIR");
+        fs::path cache_root = (tmp_base && tmp_base[0] != '\0')
+                                  ? fs::path(tmp_base)
+                                  : fs::temp_directory_path();
+        fs::path embedded_cache_dir = cache_root / "gpu_apriltags_embedded_cache_test" / "nested";
+        std::error_code ec;
+        fs::remove_all(embedded_cache_dir.parent_path(), ec);
+
+        const char* prev_env = std::getenv("GPU_APRILTAGS_CACHE_DIR");
+        const bool had_prev = (prev_env != nullptr);
+        const std::string prev_val = had_prev ? std::string(prev_env) : std::string();
+        ::setenv("GPU_APRILTAGS_CACHE_DIR", embedded_cache_dir.c_str(), 1);
+        struct EnvGuard {
+            bool had;
+            std::string val;
+            ~EnvGuard() {
+                if (had) {
+                    ::setenv("GPU_APRILTAGS_CACHE_DIR", val.c_str(), 1);
+                } else {
+                    ::unsetenv("GPU_APRILTAGS_CACHE_DIR");
+                }
+            }
+        } env_guard{had_prev, prev_val};
+
         std::atomic<int> ready{0};
         std::atomic<bool> go{false};
         std::atomic<int> failures{0};
@@ -1947,6 +1972,25 @@ void test_shader_cache_cold_concurrent_and_differential(const std::string& cli_s
         for (auto& th : threads) th.join();
         check(failures.load() == 0,
               "Cold first-use concurrent construction + detection across 4 independent embedded detectors -> 0 failures");
+
+        int metallib_count = 0;
+        int tmp_count = 0;
+        uintmax_t metallib_bytes = 0;
+        if (fs::is_directory(embedded_cache_dir, ec)) {
+            for (const auto& entry : fs::directory_iterator(embedded_cache_dir, ec)) {
+                const std::string fname = entry.path().filename().string();
+                if (fname.find(".tmp.") != std::string::npos) {
+                    ++tmp_count;
+                } else if (fname.rfind("gpu_apriltags_pso_", 0) == 0 &&
+                           entry.path().extension() == ".metallib") {
+                    ++metallib_count;
+                    metallib_bytes = fs::file_size(entry.path(), ec);
+                }
+            }
+        }
+        check(metallib_count == 1 && metallib_bytes > 0 && tmp_count == 0,
+              "Embedded cold compile persists single non-empty .metallib in GPU_APRILTAGS_CACHE_DIR with 0 .tmp.* leftovers");
+        fs::remove_all(embedded_cache_dir.parent_path(), ec);
     }
 
     // 0c. Differential test: cached embedded shader bundle vs uncached disk shader_dir must produce identical detections.
@@ -2010,6 +2054,166 @@ void test_shader_cache_cold_concurrent_and_differential(const std::string& cli_s
                     << std::fixed << std::setprecision(6) << max_corner_diff << "px)";
                 check(identical && total_tags > 0 && max_corner_diff < 1e-5, oss.str());
             }
+        }
+    }
+
+    // 0d. Persistent atomic MTLBinaryArchive cache lifecycle via GPU_APRILTAGS_CACHE_DIR:
+    //     cold creation -> warm reload parity -> truncated/corrupt archive recovery & self-heal -> unwritable dir skip.
+    {
+        const std::string disk_shader_dir = cli_shader_dir.empty() ? find_runfiles_shader_dir() : cli_shader_dir;
+        check(!disk_shader_dir.empty(), "Located shaders/ directory for persistent binary archive lifecycle test");
+        if (!disk_shader_dir.empty()) {
+            const char* tmp_base = std::getenv("TEST_TMPDIR");
+            fs::path cache_root = (tmp_base && tmp_base[0] != '\0')
+                                      ? fs::path(tmp_base)
+                                      : fs::temp_directory_path();
+            fs::path test_root = cache_root / "gpu_apriltags_archive_lifecycle_test";
+            fs::path cache_dir = test_root / "persistent" / "metal";
+            std::error_code ec;
+            fs::remove_all(test_root, ec);
+
+            const char* prev_env = std::getenv("GPU_APRILTAGS_CACHE_DIR");
+            const bool had_prev = (prev_env != nullptr);
+            const std::string prev_val = had_prev ? std::string(prev_env) : std::string();
+            struct EnvRestore {
+                bool had;
+                std::string val;
+                ~EnvRestore() {
+                    if (had) {
+                        ::setenv("GPU_APRILTAGS_CACHE_DIR", val.c_str(), 1);
+                    } else {
+                        ::unsetenv("GPU_APRILTAGS_CACHE_DIR");
+                    }
+                }
+            } env_restore{had_prev, prev_val};
+
+            ::setenv("GPU_APRILTAGS_CACHE_DIR", cache_dir.c_str(), 1);
+
+            auto scan_cache_dir = [&](const fs::path& dir, fs::path& out_archive, int& out_tmp) {
+                int archives = 0;
+                out_tmp = 0;
+                out_archive.clear();
+                std::error_code scan_ec;
+                if (!fs::is_directory(dir, scan_ec)) return 0;
+                for (const auto& entry : fs::directory_iterator(dir, scan_ec)) {
+                    const std::string fname = entry.path().filename().string();
+                    if (fname.find(".tmp.") != std::string::npos) {
+                        ++out_tmp;
+                    } else if (fname.rfind("gpu_apriltags_pso_", 0) == 0 &&
+                               entry.path().extension() == ".metallib") {
+                        ++archives;
+                        out_archive = entry.path();
+                    }
+                }
+                return archives;
+            };
+
+            auto run_and_sort = [&](gpu_apriltags::GpuAprilTagDetector& det, const bench::TestScene& sc) {
+                auto sb = upload_shared(det, sc.image.data(), sc.width, sc.height);
+                auto dets = det.detect(sb).detections;
+                std::sort(dets.begin(), dets.end(),
+                          [](const gpu_apriltags::TagDetection& a, const gpu_apriltags::TagDetection& b) {
+                              if (a.id != b.id) return a.id < b.id;
+                              if (a.center[0] != b.center[0]) return a.center[0] < b.center[0];
+                              return a.center[1] < b.center[1];
+                          });
+                return dets;
+            };
+
+            auto dets_equal = [](const std::vector<gpu_apriltags::TagDetection>& a,
+                                 const std::vector<gpu_apriltags::TagDetection>& b,
+                                 size_t expected_count) {
+                if (a.size() != b.size() || a.size() != expected_count) return false;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (a[i].id != b[i].id || a[i].hamming != b[i].hamming) return false;
+                    for (int c = 0; c < 4; ++c) {
+                        const double dx = static_cast<double>(a[i].corners[c][0]) -
+                                          static_cast<double>(b[i].corners[c][0]);
+                        const double dy = static_cast<double>(a[i].corners[c][1]) -
+                                          static_cast<double>(b[i].corners[c][1]);
+                        if (std::hypot(dx, dy) >= 1e-5) return false;
+                    }
+                }
+                return true;
+            };
+
+            gpu_apriltags::DetectorConfig cfg{};
+            cfg.families = {gpu_apriltags::TagFamilyId::Tag36h11};
+            cfg.pipeline_mode = gpu_apriltags::PipelineMode::DenseAprilTag3;
+            cfg.roi.mode = gpu_apriltags::RoiMode::AutoTileFilter;
+            cfg.shader_dir = disk_shader_dir;
+
+            // (1) Cold compile creates persistent .metallib in auto-created GPU_APRILTAGS_CACHE_DIR with 0 .tmp.* files.
+            std::vector<gpu_apriltags::TagDetection> cold_dets;
+            {
+                gpu_apriltags::GpuAprilTagDetector det_cold(cfg);
+                cold_dets = run_and_sort(det_cold, sc0);
+            }
+            fs::path archive_file;
+            int tmp_files = 0;
+            const int archive_count_cold = scan_cache_dir(cache_dir, archive_file, tmp_files);
+            const uintmax_t cold_size = (!archive_file.empty()) ? fs::file_size(archive_file, ec) : 0;
+            check(archive_count_cold == 1 && cold_size > 1024 && tmp_files == 0 &&
+                      cold_dets.size() == sc0.ground_truth.size(),
+                  "GPU_APRILTAGS_CACHE_DIR cold compile creates persistent .metallib with 0 .tmp.* leftovers");
+
+            // (2) Warm reload from persisted .metallib produces identical detections and 0 .tmp.* files.
+            std::vector<gpu_apriltags::TagDetection> warm_dets;
+            {
+                gpu_apriltags::GpuAprilTagDetector det_warm(cfg);
+                warm_dets = run_and_sort(det_warm, sc0);
+            }
+            fs::path archive_file_warm;
+            int tmp_files_warm = 0;
+            const int archive_count_warm = scan_cache_dir(cache_dir, archive_file_warm, tmp_files_warm);
+            check(archive_count_warm == 1 && archive_file_warm == archive_file && tmp_files_warm == 0 &&
+                      dets_equal(cold_dets, warm_dets, sc0.ground_truth.size()),
+                  "GPU_APRILTAGS_CACHE_DIR warm reload produces identical detections with 0 .tmp.* leftovers");
+
+            // (3) Truncated/corrupted .metallib recovers gracefully, detects identically, and heals atomically.
+            constexpr const char* kCorruptPayload = "CORRUPT_TRUNCATED_METALLIB";
+            if (!archive_file.empty()) {
+                std::ofstream corrupt(archive_file, std::ios::binary | std::ios::trunc);
+                corrupt << kCorruptPayload;
+            }
+            std::vector<gpu_apriltags::TagDetection> recovered_dets;
+            bool recovered_ok = false;
+            try {
+                gpu_apriltags::GpuAprilTagDetector det_recovered(cfg);
+                recovered_dets = run_and_sort(det_recovered, sc0);
+                recovered_ok = true;
+            } catch (...) {
+                recovered_ok = false;
+            }
+            fs::path archive_file_healed;
+            int tmp_files_healed = 0;
+            const int archive_count_healed = scan_cache_dir(cache_dir, archive_file_healed, tmp_files_healed);
+            const uintmax_t healed_size =
+                (!archive_file_healed.empty()) ? fs::file_size(archive_file_healed, ec) : 0;
+            check(recovered_ok && archive_count_healed == 1 && healed_size > 1024 && tmp_files_healed == 0 &&
+                      dets_equal(cold_dets, recovered_dets, sc0.ground_truth.size()),
+                  "Truncated/corrupted .metallib recovers gracefully, detects identically, and self-heals atomically");
+
+            // (4) Unwritable/non-directory GPU_APRILTAGS_CACHE_DIR skips disk caching gracefully without crashing.
+            fs::path blocking_file = test_root / "not_a_directory";
+            {
+                std::ofstream f(blocking_file);
+                f << "file";
+            }
+            ::setenv("GPU_APRILTAGS_CACHE_DIR", blocking_file.c_str(), 1);
+            bool unwritable_ok = false;
+            std::vector<gpu_apriltags::TagDetection> unwritable_dets;
+            try {
+                gpu_apriltags::GpuAprilTagDetector det_unwritable(cfg);
+                unwritable_dets = run_and_sort(det_unwritable, sc0);
+                unwritable_ok = true;
+            } catch (...) {
+                unwritable_ok = false;
+            }
+            check(unwritable_ok && dets_equal(cold_dets, unwritable_dets, sc0.ground_truth.size()),
+                  "Unwritable GPU_APRILTAGS_CACHE_DIR (regular file path) skips cache gracefully without crashing");
+
+            fs::remove_all(test_root, ec);
         }
     }
 }

@@ -91,7 +91,11 @@ class MetalContext {
   id<MTLComputePipelineState> require_pso(const char* name) const;
   bool all_pipeline_kernels_ready() const noexcept { return compiled_ && compiled_->missing_kernels.empty(); }
   bool has_safe_math_library() const noexcept { return compiled_ && compiled_->library_safe != nil; }
-  const std::vector<std::string>& missing_kernels() const noexcept { return compiled_->missing_kernels; }
+  const std::vector<std::string>& missing_kernels() const noexcept {
+    if (compiled_) return compiled_->missing_kernels;
+    static const std::vector<std::string> kEmpty;
+    return kEmpty;
+  }
 
  private:
   static std::shared_ptr<const CompiledLibraries> compile_libraries(id<MTLDevice> device,

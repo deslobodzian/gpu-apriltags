@@ -1,11 +1,15 @@
 #include "metal_context.hpp"
 
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <unistd.h>
 
 #include "embedded_shaders.hpp"
 
@@ -92,13 +96,51 @@ bool is_shared_chunk_name(const char* name) {
          s.find("stage_sparse_megakernel.metal") != std::string::npos;
 }
 
+constexpr const char* kCacheDirEnvVar = "GPU_APRILTAGS_CACHE_DIR";
+constexpr const char* kFallbackTmpDir = "/tmp";
+constexpr uint64_t kFnv1a64OffsetBasis = 0xCBF29CE484222325ULL;
+constexpr uint64_t kFnv1a64Prime = 0x100000001B3ULL;
+
 uint64_t fnv1a_64(const std::string& data) {
-  uint64_t h = 0xCBF29CE484222325ULL;
+  uint64_t h = kFnv1a64OffsetBasis;
   for (unsigned char c : data) {
     h ^= c;
-    h *= 0x100000001B3ULL;
+    h *= kFnv1a64Prime;
   }
   return h;
+}
+
+// Resolve persistent Metal binary archive directory:
+// 1. GPU_APRILTAGS_CACHE_DIR (when set and non-empty),
+// 2. TMPDIR (when set and non-empty),
+// 3. /tmp fallback.
+// Creates the directory if missing; returns std::nullopt if unwritable/non-dir.
+std::optional<std::filesystem::path> resolve_binary_archive_dir() {
+  namespace fs = std::filesystem;
+  auto ensure_dir = [](const char* raw) -> std::optional<fs::path> {
+    if (!raw || raw[0] == '\0') return std::nullopt;
+    fs::path dir(raw);
+    std::error_code ec;
+    if (fs::exists(dir, ec)) {
+      if (ec || !fs::is_directory(dir, ec)) return std::nullopt;
+      return dir;
+    }
+    ec.clear();
+    if (!fs::create_directories(dir, ec) || ec) {
+      if (!fs::is_directory(dir, ec) || ec) return std::nullopt;
+    }
+    return dir;
+  };
+
+  if (const char* env_cache = std::getenv(kCacheDirEnvVar);
+      env_cache && env_cache[0] != '\0') {
+    return ensure_dir(env_cache);
+  }
+  if (const char* tmpdir = std::getenv("TMPDIR");
+      tmpdir && tmpdir[0] != '\0') {
+    if (auto dir = ensure_dir(tmpdir)) return dir;
+  }
+  return ensure_dir(kFallbackTmpDir);
 }
 
 std::string strip_pragma_once(const std::string& text) {
@@ -298,28 +340,32 @@ MetalContext::compile_libraries(id<MTLDevice> device, const std::string& shader_
     }
   }
 
-  // Optional MTLBinaryArchive cache keyed by content hash (gracefully skipped if unavailable).
+  // Optional persistent MTLBinaryArchive cache keyed by content hash
+  // (gracefully skipped if cache dir is unavailable or unwritable).
   id<MTLBinaryArchive> archive = nil;
-  NSURL* archive_url = nil;
+  std::filesystem::path archive_path;
   bool archive_dirty = false;
-  if (const char* tmpdir = std::getenv("TMPDIR")) {
+  if (const auto cache_dir = resolve_binary_archive_dir()) {
     char buf[128];
     std::snprintf(buf, sizeof(buf), "gpu_apriltags_pso_%016llx.metallib",
                   static_cast<unsigned long long>(source_hash));
-    NSString* path = [[NSString stringWithUTF8String:tmpdir]
-        stringByAppendingPathComponent:[NSString stringWithUTF8String:buf]];
-    archive_url = [NSURL fileURLWithPath:path];
+    archive_path = *cache_dir / buf;
+    NSString* ns_path = [NSString stringWithUTF8String:archive_path.c_str()];
+    NSURL* archive_url = [NSURL fileURLWithPath:ns_path];
 
     MTLBinaryArchiveDescriptor* arch_desc = [[MTLBinaryArchiveDescriptor alloc] init];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+    std::error_code exists_ec;
+    if (std::filesystem::is_regular_file(archive_path, exists_ec) && !exists_ec) {
       arch_desc.url = archive_url;
     }
     NSError* arch_err = nil;
     archive = [device newBinaryArchiveWithDescriptor:arch_desc error:&arch_err];
     if (!archive && arch_desc.url != nil) {
+      // Corrupted, truncated, or driver-mismatched archive on disk: rebuild fresh.
       arch_desc.url = nil;
+      arch_err = nil;
       archive = [device newBinaryArchiveWithDescriptor:arch_desc error:&arch_err];
-      archive_dirty = true;
+      archive_dirty = (archive != nil);
     } else if (archive && arch_desc.url == nil) {
       archive_dirty = true;
     }
@@ -396,16 +442,35 @@ MetalContext::compile_libraries(id<MTLDevice> device, const std::string& shader_
   build_esm_pso(KernelNames::kEsmTrackTags, true);
   build_esm_pso(KernelNames::kEsmTrackTagsPinhole, false);
 
-  if (archive && archive_dirty && archive_url && !out->psos.empty()) {
+  if (archive && archive_dirty && !archive_path.empty() && !out->psos.empty() &&
+      out->missing_kernels.empty()) {
+    // Atomic persistence: serialize into a unique sibling temp file and rename()
+    // onto archive_path so concurrent readers or sudden power loss never see a
+    // truncated/corrupt .metallib.
+    static std::atomic<uint64_t> s_tmp_seq{0};
+    const uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::filesystem::path tmp_path =
+        archive_path.string() + ".tmp." +
+        std::to_string(static_cast<unsigned long long>(::getpid())) + "." +
+        std::to_string(static_cast<unsigned long long>(seq));
+    NSURL* tmp_url =
+        [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
     NSError* save_err = nil;
-    [archive serializeToURL:archive_url error:&save_err];
-    // Ignore serialize failure (e.g. read-only TMPDIR in sandbox).
+    const BOOL serialized = [archive serializeToURL:tmp_url error:&save_err];
+    std::error_code rm_ec;
+    if (serialized) {
+      if (::rename(tmp_path.c_str(), archive_path.c_str()) != 0) {
+        std::filesystem::remove(tmp_path, rm_ec);
+      }
+    } else {
+      std::filesystem::remove(tmp_path, rm_ec);
+    }
   }
   return out;
 }
 
 id<MTLComputePipelineState> MetalContext::pso(const char* name) const noexcept {
-  if (!compiled_) return nil;
+  if (!compiled_ || !name) return nil;
   auto it = compiled_->psos.find(name);
   return (it != compiled_->psos.end()) ? it->second : nil;
 }
@@ -413,7 +478,8 @@ id<MTLComputePipelineState> MetalContext::pso(const char* name) const noexcept {
 id<MTLComputePipelineState> MetalContext::require_pso(const char* name) const {
   id<MTLComputePipelineState> p = pso(name);
   if (!p) {
-    throw std::runtime_error(std::string("Required Metal compute kernel not found in compiled library: ") + name);
+    throw std::runtime_error(std::string("Required Metal compute kernel not found in compiled library: ") +
+                             (name ? name : "<null>"));
   }
   return p;
 }
