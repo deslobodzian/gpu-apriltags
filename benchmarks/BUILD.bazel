@@ -79,6 +79,28 @@ cc_binary(
     ],
 )
 
+# Public Hugging Face NAPA corpus benchmark (zwatx/napa-apriltag-benchmark, GPL-3.0-only,
+# fetched on demand into git-ignored benchmarks/build/napa_benchmark via
+# `scripts/fetch_napa_benchmark.sh`). This target builds GPL-free (gpu-apriltags + AprilTag 3);
+# use `:bench_napa_corpus` below for head-to-head comparison with NAPA's C core.
+cc_binary(
+    name = "bench_napa_corpus_gpu",
+    srcs = ["bench_napa_corpus.cpp"],
+    copts = [
+        "-std=c++23",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    linkopts = ["-lz"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":bench_common",
+        "//:gpu_apriltags",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
+
 # Optional NAPA comparison targets (GPL-3.0-only, fetched on demand into git-ignored
 # benchmarks/build/napa via `scripts/fetch_napa.sh` and never committed to this repo).
 # Marked manual so `bazel build //...` stays 100% offline and GPL-free by default.
@@ -90,7 +112,7 @@ cc_library(
         allow_empty = True,
     ),
     hdrs = glob(
-        ["build/napa/src/napa_vision/_native/*.h"],
+        ["build/napa/src/napa_vision/_native/**/*.h"],
         allow_empty = True,
     ),
     copts = [
@@ -113,6 +135,27 @@ cc_binary(
         "-Wextra",
         "-Wpedantic",
     ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":bench_common",
+        ":napa_core",
+        "//:gpu_apriltags",
+        "//third_party:apriltag_cpu_ref",
+    ],
+)
+
+cc_binary(
+    name = "bench_napa_corpus",
+    srcs = ["bench_napa_corpus.cpp"],
+    copts = [
+        "-std=c++23",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+    ],
+    defines = ["HAVE_NAPA"],
+    linkopts = ["-lz"],
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:macos"],
     deps = [

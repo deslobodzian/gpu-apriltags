@@ -50,7 +50,7 @@ Measured on **Apple M4 Pro** (macOS 26.3, 12-core CPU with 8 Performance cores, 
 | **3840×2160** | challenging | 0.998 | 1.090 | 3.972 | **0.526** | **0.270** | **0.882** / **0.547** | 5.594 / 1.284 | 26.832 |
 | **3840×2160** | empty clutter | 5.014 | 3.447 | 12.684 | **1.107** | **0.748** | **1.860** / **1.320** | 16.579 / 4.617 | 25.761 |
 
-Full 16-scene tables, methodology, and raw CSV live in [`benchmarks/napa_comparison_results.md`](benchmarks/napa_comparison_results.md) and [`benchmarks/gpu_vs_cpu_results.md`](benchmarks/gpu_vs_cpu_results.md).
+Full 16-scene tables, methodology, and raw CSV live in [`benchmarks/napa_comparison_results.md`](benchmarks/napa_comparison_results.md) and [`benchmarks/gpu_vs_cpu_results.md`](benchmarks/gpu_vs_cpu_results.md). Head-to-head results on the external 4,500-image public [`zwatx/napa-apriltag-benchmark`](https://huggingface.co/datasets/zwatx/napa-apriltag-benchmark) corpus (`v1.1.0`: `main`, `stress`, `range`) live in [`benchmarks/napa_corpus_results.md`](benchmarks/napa_corpus_results.md).
 
 ### C. Real-World Stress Accuracy & End-to-End Pose (`bench_realworld --ab-photometric`, Apple M4 Pro)
 
@@ -150,6 +150,12 @@ bazel run //benchmarks:bench_realworld -- --ab-photometric
 # Run head-to-head benchmark vs NAPA & AprilTag 3 (fetches GPL-3.0 NAPA into git-ignored benchmarks/build/napa)
 ./scripts/fetch_napa.sh
 bazel run //benchmarks:bench_vs_napa -- --no-cpu
+
+# Run on the public 4,500-image zwatx/napa-apriltag-benchmark corpus (v1.1.0, GPL-3.0-only;
+# fetched into git-ignored benchmarks/build/napa_benchmark; set HF_TOKEN to avoid HF rate limits)
+./scripts/fetch_napa_benchmark.sh                        # or --splits range for quick 900-frame subset
+bazel run //benchmarks:bench_napa_corpus -- --reps 3     # head-to-head with NAPA (use --reps 10 for NAPA protocol)
+bazel run //benchmarks:bench_napa_corpus_gpu -- --reps 3 # GPL-free GPU-only (+ optional --with-cpu)
 ```
 
 ---
