@@ -24,12 +24,54 @@ id<MTLBuffer> alloc_buffer(id<MTLDevice> device, size_t bytes, MTLResourceOption
 
 }  // namespace
 
+void GpuFrameSlot::ensure_work_gray(id<MTLDevice> device, uint32_t work_w, uint32_t work_h) {
+  const size_t req_bytes = std::max<size_t>(16u, static_cast<size_t>(work_w) * static_cast<size_t>(work_h));
+  if (!work_gray || req_bytes > cap_work_gray_bytes) {
+    cap_work_gray_bytes = std::max(cap_work_gray_bytes, req_bytes);
+    work_gray = alloc_buffer(device, cap_work_gray_bytes, MTLResourceStorageModePrivate, "work_gray");
+  }
+}
+
+void GpuFrameSlot::ensure_roi_half_gray(id<MTLDevice> device, uint32_t work_w, uint32_t work_h) {
+  const size_t req_bytes = std::max<size_t>(
+      16u, static_cast<size_t>((work_w + 1u) / 2u) * static_cast<size_t>((work_h + 1u) / 2u));
+  if (!roi_half_gray || req_bytes > cap_roi_half_bytes) {
+    cap_roi_half_bytes = std::max(cap_roi_half_bytes, req_bytes);
+    roi_half_gray = alloc_buffer(device, cap_roi_half_bytes, MTLResourceStorageModePrivate, "roi_half_gray");
+  }
+}
+
+void GpuFrameSlot::ensure_esm_capacity(id<MTLDevice> device) {
+  constexpr MTLResourceOptions kShared = MTLResourceStorageModeShared;
+  if (!frame_params) {
+    frame_params = alloc_buffer(device, kFrameParamsBytes, kShared, "frame_params");
+  }
+  if (!esm_inputs) {
+    esm_inputs = alloc_buffer(device, max_esm_tracks * sizeof(GpuEsmTrackInput), kShared, "esm_inputs");
+  }
+  if (!detections) {
+    detections = alloc_buffer(device, max_detections * sizeof(GpuTagDetection), kShared, "detections");
+  }
+  if (!counters) {
+    counters = alloc_buffer(device, sizeof(GpuPipelineCounters), kShared, "counters");
+  }
+}
+
+void GpuFrameSlot::ensure_sync_event(id<MTLDevice> device) {
+  if (!sync_event) {
+    sync_event = [device newSharedEvent];
+    sync_event_value = 0u;
+  }
+}
+
 void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
                                    uint32_t full_w,
                                    uint32_t full_h,
                                    uint32_t work_w,
                                    uint32_t work_h,
-                                   uint32_t tile_size) {
+                                   uint32_t tile_size,
+                                   bool need_work_gray,
+                                   bool need_roi_half_gray) {
   const uint32_t ts = (tile_size == 0) ? GPU_APRILTAG_ROI_TILE_SIZE : tile_size;
   const uint32_t tiles_x = (work_w + ts - 1u) / ts;
   const uint32_t tiles_y = (work_h + ts - 1u) / ts;
@@ -40,7 +82,8 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
 
   const bool need_work = (req_work_px > cap_work_px) || !thresh_img;
   const bool need_tiles = (total_tiles > cap_tiles) || !tile_mask;
-  const bool need_fixed = !counters || !detections || !indirect_args || !cluster_spans || !esm_inputs;
+  const bool need_fixed = !frame_params || !counters || !detections || !indirect_args ||
+                          !cluster_spans || !esm_inputs || !roi_hints;
 
   constexpr MTLResourceOptions kPriv = MTLResourceStorageModePrivate;
   constexpr MTLResourceOptions kShared = MTLResourceStorageModeShared;
@@ -58,15 +101,9 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
     cap_work_w = std::max(cap_work_w, work_w);
     cap_work_h = std::max(cap_work_h, work_h);
     const size_t work_px = static_cast<size_t>(cap_work_w) * static_cast<size_t>(cap_work_h);
-    const size_t half_px = std::max<size_t>(
-        16u, static_cast<size_t>((cap_work_w + 1u) / 2u) * static_cast<size_t>((cap_work_h + 1u) / 2u));
 
-    work_gray = alloc_buffer(device, work_px * sizeof(uint8_t), kPriv, "work_gray");
-    roi_half_gray = alloc_buffer(device, half_px * sizeof(uint8_t), kPriv, "roi_half_gray");
     thresh_img = alloc_buffer(device, work_px * sizeof(uint8_t), kPriv, "thresh_img");
     uf_parent = alloc_buffer(device, work_px * sizeof(uint32_t), kPriv, "uf_parent");
-    uf_size = alloc_buffer(device, work_px * sizeof(uint32_t), kPriv, "uf_size");
-    root_to_blob = alloc_buffer(device, work_px * sizeof(uint16_t), kPriv, "root_to_blob");
 
     // Up to ~0.85 boundary edges/pixel can occur on dense high-frequency clutter
     // with ROI disabled; sizing at 90% of work_px prevents edge overflow while
@@ -76,25 +113,49 @@ void GpuFrameSlot::ensure_capacity(id<MTLDevice> device,
     max_edge_points = std::max(max_edge_points, desired_edges);
     max_sort_blocks = (max_edge_points + 1023u) / 1024u;
 
+    // Disjoint-lifetime buffer aliasing (same MTLBuffer -> 100% automatic Metal hazard tracking,
+    // zero conflict with capture_debug_buffers which only reads tile_mask/thresh_img/uf_parent/edges/quads):
+    //   1) uf_size (dead after Stage 2d) <-> sort_keys_b / run_starts (written starting Stage 3b)
+    //   2) root_to_blob (dead after Stage 3a) <-> radix_hist / block_run_counts (written starting Stage 3b)
+    const size_t uf_size_alias_bytes =
+        std::max<size_t>(work_px, static_cast<size_t>(max_edge_points) + 1u) * sizeof(uint32_t);
+    uf_size = alloc_buffer(device, uf_size_alias_bytes, kPriv, "uf_size_sort_keys_b");
+    sort_keys_b = uf_size;
+
+    const size_t root_hist_alias_bytes = std::max<size_t>(
+        work_px * sizeof(uint16_t),
+        (256u * static_cast<size_t>(max_sort_blocks) + 1u) * sizeof(uint32_t));
+    root_to_blob = alloc_buffer(device, root_hist_alias_bytes, kPriv, "root_to_blob_radix_hist");
+    radix_hist = root_to_blob;
+
     edge_points = alloc_buffer(device, max_edge_points * sizeof(GpuEdgePoint), kPriv, "edge_points");
     sort_keys_a = alloc_buffer(device, max_edge_points * sizeof(uint32_t), kPriv, "sort_keys_a");
-    sort_keys_b = alloc_buffer(device, (max_edge_points + 1u) * sizeof(uint32_t), kPriv, "sort_keys_b");
     sort_vals_a = alloc_buffer(device, max_edge_points * sizeof(uint32_t), kPriv, "sort_vals_a");
     sort_vals_b = alloc_buffer(device, max_edge_points * sizeof(uint32_t), kPriv, "sort_vals_b");
-    radix_hist =
-        alloc_buffer(device, (256u * max_sort_blocks + 1u) * sizeof(uint32_t), kPriv, "radix_hist");
     radix_bucket_totals = alloc_buffer(device, 256u * sizeof(uint32_t), kPriv, "radix_bucket_totals");
   }
 
-  if (need_fixed) {
-    roi_hints = alloc_buffer(device, max_roi_hints * sizeof(GpuRoiHintRect), kShared, "roi_hints");
-    esm_inputs = alloc_buffer(device, max_esm_tracks * sizeof(GpuEsmTrackInput), kShared, "esm_inputs");
-    detections = alloc_buffer(device, max_detections * sizeof(GpuTagDetection), kShared, "detections");
-    counters = alloc_buffer(device, sizeof(GpuPipelineCounters), kShared, "counters");
+  if (need_work_gray) {
+    ensure_work_gray(device, std::max(cap_work_w, work_w), std::max(cap_work_h, work_h));
+  }
+  if (need_roi_half_gray) {
+    ensure_roi_half_gray(device, std::max(cap_work_w, work_w), std::max(cap_work_h, work_h));
+  }
 
-    cluster_spans = alloc_buffer(device, max_clusters * sizeof(GpuClusterSpan), kPriv, "cluster_spans");
-    candidate_quads = alloc_buffer(device, max_quads * sizeof(GpuCandidateQuad), kPriv, "candidate_quads");
-    indirect_args = alloc_buffer(device, sizeof(GpuIndirectArgTable), kPriv, "indirect_args");
+  if (need_fixed) {
+    ensure_esm_capacity(device);
+    if (!roi_hints) {
+      roi_hints = alloc_buffer(device, max_roi_hints * sizeof(GpuRoiHintRect), kShared, "roi_hints");
+    }
+    if (!cluster_spans) {
+      cluster_spans = alloc_buffer(device, max_clusters * sizeof(GpuClusterSpan), kPriv, "cluster_spans");
+    }
+    if (!candidate_quads) {
+      candidate_quads = alloc_buffer(device, max_quads * sizeof(GpuCandidateQuad), kPriv, "candidate_quads");
+    }
+    if (!indirect_args) {
+      indirect_args = alloc_buffer(device, sizeof(GpuIndirectArgTable), kPriv, "indirect_args");
+    }
   }
   (void)full_w;
   (void)full_h;
@@ -106,19 +167,10 @@ void GpuFrameSlot::ensure_sparse_capacity(id<MTLDevice> device,
                                           size_t pyr_bytes,
                                           uint32_t total_tmm) {
   constexpr MTLResourceOptions kPriv = MTLResourceStorageModePrivate;
-  constexpr MTLResourceOptions kShared = MTLResourceStorageModeShared;
 
-  if (!detections) {
-    detections = alloc_buffer(device, max_detections * sizeof(GpuTagDetection), kShared, "detections");
-  }
-  if (!counters) {
-    counters = alloc_buffer(device, sizeof(GpuPipelineCounters), kShared, "counters");
-  }
+  ensure_esm_capacity(device);
   if (!indirect_args) {
     indirect_args = alloc_buffer(device, sizeof(GpuIndirectArgTable), kPriv, "indirect_args");
-  }
-  if (!esm_inputs) {
-    esm_inputs = alloc_buffer(device, max_esm_tracks * sizeof(GpuEsmTrackInput), kShared, "esm_inputs");
   }
 
   const size_t req_pyr = std::max<size_t>(16u, pyr_bytes);

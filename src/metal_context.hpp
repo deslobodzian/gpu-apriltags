@@ -3,14 +3,34 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <future>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "gpu_apriltags/types.hpp"
 
 namespace gpu_apriltags::detail {
+
+struct TransparentStringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+  size_t operator()(const std::string& s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+  size_t operator()(const char* s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+};
+
+struct TransparentStringEq {
+  using is_transparent = void;
+  bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
 
 // Exact kernel names defined in docs/kernel_abi.md.
 struct KernelNames {
@@ -24,10 +44,7 @@ struct KernelNames {
   static constexpr const char* kRoiDilateAndCompact = "roi_dilate_and_compact";
   static constexpr const char* kRoiWriteIndirectArgs = "roi_write_indirect_args";
 
-  static constexpr const char* kAdaptiveThreshold = "adaptive_threshold_active_tiles";
   static constexpr const char* kThresholdAndCclTileLocalUf = "threshold_and_ccl_tile_local_uf";
-
-  static constexpr const char* kCclTileLocalUf = "ccl_tile_local_uf";
   static constexpr const char* kCclSeamStitch = "ccl_seam_stitch";
   static constexpr const char* kCclFlattenAndCount = "ccl_flatten_and_count";
   static constexpr const char* kCclCompactBlobs = "ccl_compact_blobs";
@@ -37,7 +54,6 @@ struct KernelNames {
   static constexpr const char* kRadixSortHistogram = "radix_sort_histogram";
   static constexpr const char* kRadixSortScanBuckets = "radix_sort_scan_buckets";
   static constexpr const char* kRadixSortScanTotals = "radix_sort_scan_totals";
-  static constexpr const char* kRadixSortScanBucketsAndTotals = "radix_sort_scan_buckets_and_totals";
   static constexpr const char* kRadixSortScatter = "radix_sort_scatter";
   static constexpr const char* kClusterCountBlockRuns = "cluster_count_block_runs";
   static constexpr const char* kClusterScanBlockRuns = "cluster_scan_block_runs";
@@ -51,7 +67,6 @@ struct KernelNames {
   static constexpr const char* kRefineQuadEdges = "refine_quad_edges";
 
   static constexpr const char* kDecodeCandidateQuads = "decode_candidate_quads";
-  static constexpr const char* kWriteNmsIndirectArgs = "write_nms_indirect_args";
   static constexpr const char* kNmsDeduplicateDetections = "nms_deduplicate_detections";
   static constexpr const char* kPhotometricRefineDetections = "photometric_refine_detections";
 
@@ -71,12 +86,23 @@ class MetalContext {
     id<MTLDevice> device = nil;
     id<MTLLibrary> library_fast = nil;
     id<MTLLibrary> library_safe = nil;
-    std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
+    std::vector<id<MTLLibrary>> libraries;
+    std::unordered_map<std::string, id<MTLComputePipelineState>, TransparentStringHash, TransparentStringEq> psos;
     std::vector<std::string> missing_kernels;
+    mutable std::shared_future<void> archive_save_future;
+
+    void wait_archive_save() const noexcept {
+      if (archive_save_future.valid()) {
+        try {
+          archive_save_future.wait();
+        } catch (...) {
+        }
+      }
+    }
   };
 
   explicit MetalContext(const std::string& shader_dir = {});
-  ~MetalContext() = default;
+  ~MetalContext();
 
   MetalContext(const MetalContext&) = delete;
   MetalContext& operator=(const MetalContext&) = delete;
@@ -87,6 +113,7 @@ class MetalContext {
   id<MTLDevice> device() const noexcept { return device_; }
   id<MTLCommandQueue> queue() const noexcept { return queue_; }
 
+  id<MTLComputePipelineState> pso(std::string_view name) const noexcept;
   id<MTLComputePipelineState> pso(const char* name) const noexcept;
   id<MTLComputePipelineState> require_pso(const char* name) const;
   bool all_pipeline_kernels_ready() const noexcept { return compiled_ && compiled_->missing_kernels.empty(); }

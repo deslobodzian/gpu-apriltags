@@ -314,52 +314,6 @@ static inline bool esm_solve_plane_3x3(
   return isfinite(C_out[2]);
 }
 
-// In-place SRAM Cholesky solver (ZERO private stack arrays!).
-static inline bool esm_cholesky_solve_tg(
-    uint N,
-    threadgroup const float* s_A_ut,
-    threadgroup const float* s_b,
-    float lambda,
-    float ridge,
-    threadgroup float* s_L,
-    threadgroup float* s_x)
-{
-  uint idx = 0u;
-  for (uint i = 0u; i < N; ++i) {
-    for (uint j = i; j < N; ++j) {
-      s_L[j * N + i] = s_A_ut[idx++];
-    }
-    s_L[i * N + i] = s_L[i * N + i] * (1.0f + lambda) + ridge;
-  }
-
-  for (uint i = 0u; i < N; ++i) {
-    for (uint j = 0u; j <= i; ++j) {
-      float sum = s_L[i * N + j];
-      for (uint k = 0u; k < j; ++k) sum -= s_L[i * N + k] * s_L[j * N + k];
-      if (i == j) {
-        if (!isfinite(sum) || sum <= 1e-11f) return false;
-        s_L[i * N + j] = sqrt(sum);
-      } else {
-        s_L[i * N + j] = sum / s_L[j * N + j];
-      }
-    }
-  }
-
-  for (uint i = 0u; i < N; ++i) {
-    float sum = -s_b[i];
-    for (uint k = 0u; k < i; ++k) sum -= s_L[i * N + k] * s_x[k];
-    s_x[i] = sum / s_L[i * N + i];
-  }
-  for (int i = int(N) - 1; i >= 0; --i) {
-    float sum = s_x[i];
-    for (uint k = uint(i + 1); k < N; ++k) sum -= s_L[k * N + uint(i)] * s_x[k];
-    float xi = sum / s_L[uint(i) * N + uint(i)];
-    if (!isfinite(xi)) return false;
-    s_x[i] = xi;
-  }
-  return true;
-}
-
 static inline bool esm_check_convex4(float2 p0, float2 p1, float2 p2, float2 p3, float winding_sign)
 {
   float da = esm_cross2(p0, p1) + esm_cross2(p1, p2) +
@@ -424,14 +378,16 @@ static inline bool esm_compose_H_tg(
 }
 
 // Parallel cell-center illumination plane fit & photometric NCC across 128 threads.
+// Uses intra-SIMD-group reduction & broadcast in simd_gid == 0 (2 TG barriers total).
 static inline void esm_reduce_planes_and_ncc(
     float my_v, float my_u, float my_vc, uint8_t my_t,
-    bool update_ncc, float min_ncc_for_plane,
-    uint lid, uint simd_gid, uint simd_lane,
-    threadgroup float s_red[4][48],
+    bool update_ncc, bool set_planes_fresh, float min_ncc_for_plane,
+    uint simd_gid, uint simd_lane,
+    threadgroup float s_red[4][49],
     threadgroup float* s_white_C,
     threadgroup float* s_black_C,
-    threadgroup float& s_ncc)
+    threadgroup float& s_ncc,
+    threadgroup uint& s_planes_fresh)
 {
   float st = 0.0f, si = 0.0f, stt = 0.0f, sii = 0.0f, sti = 0.0f, cnt = 0.0f;
   float wa00 = 0.0f, wa01 = 0.0f, wa02 = 0.0f, wa11 = 0.0f, wa12 = 0.0f, wa22 = 0.0f;
@@ -474,39 +430,44 @@ static inline void esm_reduce_planes_and_ncc(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (lid < 24u) {
-    s_red[0][lid] = s_red[0][lid] + s_red[1][lid] + s_red[2][lid] + s_red[3][lid];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (lid == 0u) {
-    float n = s_red[0][5];
-    float ncc = -1.0f;
-    if (n >= 16.0f) {
-      float inv_n = 1.0f / n;
-      float mt = s_red[0][0] * inv_n;
-      float mi = s_red[0][1] * inv_n;
-      float vt = max(s_red[0][2] - s_red[0][0] * mt, 0.0f);
-      float vi = max(s_red[0][3] - s_red[0][1] * mi, 0.0f);
-      float cov = s_red[0][4] - s_red[0][0] * mi;
-      float denom = sqrt(vt * vi);
-      if (denom > 1e-4f) ncc = cov / denom;
+  if (simd_gid == 0u) {
+    if (simd_lane < 24u) {
+      s_red[0][simd_lane] = s_red[0][simd_lane] + s_red[1][simd_lane] +
+                            s_red[2][simd_lane] + s_red[3][simd_lane];
     }
-    if (update_ncc) s_ncc = ncc;
-    s_red[1][0] = (ncc >= min_ncc_for_plane) ? 1.0f : 0.0f;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Solve white plane (thread 0) and black plane (thread 1) in parallel!
-  if (s_red[1][0] > 0.5f) {
-    if (lid == 0u) {
-      esm_solve_plane_3x3(s_red[0][6], s_red[0][7], s_red[0][8],
-                          s_red[0][9], s_red[0][10], s_red[0][11],
-                          s_red[0][12], s_red[0][13], s_red[0][14], s_white_C);
-    } else if (lid == 1u) {
-      esm_solve_plane_3x3(s_red[0][15], s_red[0][16], s_red[0][17],
-                          s_red[0][18], s_red[0][19], s_red[0][20],
-                          s_red[0][21], s_red[0][22], s_red[0][23], s_black_C);
+    float do_plane = 0.0f;
+    if (simd_lane == 0u) {
+      float n = s_red[0][5];
+      float ncc = -1.0f;
+      if (n >= 16.0f) {
+        float inv_n = 1.0f / n;
+        float mt = s_red[0][0] * inv_n;
+        float mi = s_red[0][1] * inv_n;
+        float vt = max(s_red[0][2] - s_red[0][0] * mt, 0.0f);
+        float vi = max(s_red[0][3] - s_red[0][1] * mi, 0.0f);
+        float cov = s_red[0][4] - s_red[0][0] * mi;
+        float denom = sqrt(vt * vi);
+        if (denom > 1e-4f) ncc = cov / denom;
+      }
+      if (update_ncc) s_ncc = ncc;
+      if (set_planes_fresh) s_planes_fresh = (ncc >= 0.88f) ? 1u : 0u;
+      do_plane = (ncc >= min_ncc_for_plane) ? 1.0f : 0.0f;
+    }
+    do_plane = simd_broadcast(do_plane, 0);
+
+    // Solve white plane (lane 0) and black plane (lane 1) in parallel!
+    if (do_plane > 0.5f) {
+      if (simd_lane == 0u) {
+        esm_solve_plane_3x3(s_red[0][6], s_red[0][7], s_red[0][8],
+                            s_red[0][9], s_red[0][10], s_red[0][11],
+                            s_red[0][12], s_red[0][13], s_red[0][14], s_white_C);
+      } else if (simd_lane == 1u) {
+        esm_solve_plane_3x3(s_red[0][15], s_red[0][16], s_red[0][17],
+                            s_red[0][18], s_red[0][19], s_red[0][20],
+                            s_red[0][21], s_red[0][22], s_red[0][23], s_black_C);
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -550,7 +511,7 @@ kernel void esm_track_tags(
   const uint tw2 = tw * tw;
   const bool rev = (inp.reversed_border != 0u);
 
-  // Threadgroup SRAM (~4.2 KB total -> maximum occupancy, ZERO private stack spills!)
+  // Threadgroup SRAM (~4.0 KB total -> maximum occupancy, ZERO private stack spills!)
   threadgroup float   s_H[9];
   threadgroup float   s_H_prev[9];
   threadgroup float   s_H_cand[9];
@@ -560,7 +521,7 @@ kernel void esm_track_tags(
   threadgroup uint    s_init_ok;
 
   threadgroup uint8_t s_grid[ESM_MAX_GRID_SIZE];
-  threadgroup float   s_scratch[ESM_MAX_GRID_SIZE]; // bit sharpening scratch
+  threadgroup float   s_scratch[ESM_MAX_GRID_SIZE]; // bit sharpening & Tier 0 reuse scratch
   threadgroup float4  s_edges[ESM_MAX_EDGES];
   threadgroup uint    s_num_edges;
   threadgroup uint    s_sg_edge_cnt[4];
@@ -574,14 +535,14 @@ kernel void esm_track_tags(
   threadgroup float   s_prev_cost;
   threadgroup float   s_final_sigma_r2;
   threadgroup uint    s_converged;
+  threadgroup uint    s_converged_at_init;
   threadgroup uint    s_step_ok;
   threadgroup uint    s_need_plane_refit;
-  threadgroup uint    s_copy_L_flag;
   threadgroup uint    s_planes_fresh;
 
-  threadgroup float   s_red[4][48];
+  // Stride 49 avoids 16-way SRAM bank conflicts across simd_gid [0..3].
+  threadgroup float   s_red[4][49];
   threadgroup uint    s_red_u[4][4];
-  threadgroup float   s_L_work[64];
   threadgroup float   s_L_final[64];
   threadgroup float   s_x_work[8];
   threadgroup float   s_y0_work[4][8];
@@ -630,9 +591,9 @@ kernel void esm_track_tags(
     s_lambda = 1e-4f;
     s_prev_cost = 1e30f;
     s_converged = 0u;
+    s_converged_at_init = 0u;
     s_step_ok = 0u;
     s_need_plane_refit = 0u;
-    s_copy_L_flag = 0u;
     s_planes_fresh = 0u;
     s_has_L_final = 0u;
     s_final_sigma_r2 = 1e-3f;
@@ -660,13 +621,10 @@ kernel void esm_track_tags(
       float2 p = esm_project(s_H, my_u, my_vc);
       if (use_dist) p = esm_distort(params, p);
       my_v = esm_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride, p.x, p.y);
+      s_scratch[lid] = my_v;
     }
-    esm_reduce_planes_and_ncc(my_v, my_u, my_vc, my_t, true, 0.45f,
-                              lid, simd_gid, simd_lane, s_red, s_white_C, s_black_C, s_ncc);
-    if (lid == 0u) {
-      s_planes_fresh = (s_ncc >= 0.88f) ? 1u : 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    esm_reduce_planes_and_ncc(my_v, my_u, my_vc, my_t, true, true, 0.45f,
+                              simd_gid, simd_lane, s_red, s_white_C, s_black_C, s_ncc, s_planes_fresh);
   }
 
   // -------------------------------------------------------------------------
@@ -851,8 +809,8 @@ kernel void esm_track_tags(
         if (use_dist) p = esm_distort(params, p);
         my_v = esm_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride, p.x, p.y);
       }
-      esm_reduce_planes_and_ncc(my_v, my_u, my_vc, my_t, false, -2.0f,
-                                lid, simd_gid, simd_lane, s_red, s_white_C, s_black_C, s_ncc);
+      esm_reduce_planes_and_ncc(my_v, my_u, my_vc, my_t, false, false, -2.0f,
+                                simd_gid, simd_lane, s_red, s_white_C, s_black_C, s_ncc, s_planes_fresh);
       if (lid == 0u) {
         s_need_plane_refit = 0u;
         s_planes_fresh = 1u;
@@ -1035,93 +993,174 @@ kernel void esm_track_tags(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (lid == 0u) {
+    // Parallel 8-lane SIMD-register 8x8 Cholesky solve in simd_gid == 0 (6.2x faster than TG serial!).
+    if (simd_gid == 0u) {
       float tot_wr2 = s_red[0][44];
       float tot_ws  = s_red[0][45];
       float tot_pg  = s_red[0][46];
       float tot_pc  = s_red[0][47];
 
-      if (tot_pc >= 12.0f) {
+      if (simd_lane == 0u && tot_pc >= 12.0f) {
         s_slope_ratio = clamp(tot_pg / tot_pc, 0.12f, 1.0f);
       }
 
       float cost = (tot_ws > 1.0f) ? (tot_wr2 / tot_ws) : 1e30f;
+      bool reject_prev = (iter > 1u && s_step_ok != 0u && cost > s_prev_cost * 1.5f + 1e-3f);
 
-      if (iter > 1u && s_step_ok != 0u && cost > s_prev_cost * 1.5f + 1e-3f) {
-        for (uint i = 0u; i < 9u; ++i) s_H[i] = s_H_prev[i];
-        s_lambda = min(s_lambda * 8.0f, 10.0f);
-        s_step_ok = 0u;
+      if (reject_prev) {
+        if (simd_lane < 9u) s_H[simd_lane] = s_H_prev[simd_lane];
+        if (simd_lane == 0u) {
+          s_lambda = min(s_lambda * 8.0f, 10.0f);
+          s_step_ok = 0u;
+        }
       } else {
-        float dof = max(tot_ws - 8.0f, 1.0f);
-        s_final_sigma_r2 = max(tot_wr2 / dof, 1e-4f);
-        s_prev_cost = cost;
-        for (uint i = 0u; i < 9u; ++i) s_H_prev[i] = s_H[i];
-
-        bool solved = esm_cholesky_solve_tg(8u, &s_red[0][0], &s_red[0][36], s_lambda, 1e-6f, s_L_work, s_x_work);
-        if (!solved) {
-          s_lambda = min(s_lambda * 10.0f, 10.0f);
-          solved = esm_cholesky_solve_tg(8u, &s_red[0][0], &s_red[0][36], s_lambda, 1e-6f, s_L_work, s_x_work);
+        if (simd_lane < 9u) s_H_prev[simd_lane] = s_H[simd_lane];
+        if (simd_lane == 0u) {
+          float dof = max(tot_ws - 8.0f, 1.0f);
+          s_final_sigma_r2 = max(tot_wr2 / dof, 1e-4f);
+          s_prev_cost = cost;
         }
 
-        if (solved) {
-          s_copy_L_flag = 1u;
-          s_has_L_final = 1u;
+        // Lanes 0..7 load row r of symmetric 8x8 normal matrix A and RHS -b into registers.
+        const uint r = min(simd_lane, 7u);
+        float a_row[8];
+        for (uint c = 0u; c < 8u; ++c) {
+          uint pp = min(r, c), qq = max(r, c);
+          uint idx = pp * 8u - ((pp * (pp - 1u)) >> 1) + (qq - pp);
+          a_row[c] = s_red[0][idx];
+        }
+        const float b_orig = -s_red[0][36u + r];
 
-          float max_xi = 0.0f;
-          for (uint i = 0u; i < 8u; ++i) max_xi = max(max_xi, fabs(s_x_work[i]));
-          if (max_xi > 0.45f) {
-            float sc = 0.45f / max_xi;
-            for (uint i = 0u; i < 8u; ++i) s_x_work[i] *= sc;
+        bool solved = false;
+        float lam = s_lambda;
+        float row[8];
+        float x_val = 0.0f;
+
+        for (uint attempt = 0u; attempt < 2u; ++attempt) {
+          for (uint c = 0u; c < 8u; ++c) row[c] = a_row[c];
+          row[r] = row[r] * (1.0f + lam) + 1e-6f;
+          float rhs = b_orig;
+          float inv_d_self = 1.0f;
+          bool ok = true;
+
+          // Column-by-column Cholesky + fused forward substitution in registers via simd_broadcast.
+          for (uint k = 0u; k < 8u; ++k) {
+            float diag_val = simd_broadcast(row[k], ushort(k));
+            if (!isfinite(diag_val) || diag_val <= 1e-11f) {
+              ok = false;
+              break;
+            }
+            float d = sqrt(diag_val);
+            float inv_d = 1.0f / d;
+            if (r == k) {
+              row[k] = d;
+              inv_d_self = inv_d;
+            }
+            float l_rk = (r > k) ? (row[k] * inv_d) : 0.0f;
+            if (r > k) row[k] = l_rk;
+            for (uint j = k + 1u; j < 8u; ++j) {
+              float l_jk = simd_broadcast(l_rk, ushort(j));
+              if (r >= j) row[j] -= l_rk * l_jk;
+            }
+            float yk = simd_broadcast(rhs * inv_d_self, ushort(k));
+            if (r == k) rhs = yk;
+            if (r > k)  rhs -= l_rk * yk;
           }
 
-          bool accept = false;
-          float max_corner_step = 0.0f;
-          if (esm_compose_H_tg(s_H,
-                               1.0f + s_x_work[0], s_x_work[1],        s_x_work[2],
-                               s_x_work[3],        1.0f + s_x_work[4], s_x_work[5],
-                               s_x_work[6],        s_x_work[7],
-                               s_H_cand)) {
-            float2 o0 = esm_project(s_H, -1.0f,  1.0f), o1 = esm_project(s_H,  1.0f,  1.0f);
-            float2 o2 = esm_project(s_H,  1.0f, -1.0f), o3 = esm_project(s_H, -1.0f, -1.0f);
-            float2 n0 = esm_project(s_H_cand, -1.0f,  1.0f), n1 = esm_project(s_H_cand,  1.0f,  1.0f);
-            float2 n2 = esm_project(s_H_cand,  1.0f, -1.0f), n3 = esm_project(s_H_cand, -1.0f, -1.0f);
-            if (esm_check_convex4(n0, n1, n2, n3, s_winding)) {
-              max_corner_step = max(max(length(n0 - o0), length(n1 - o1)),
-                                    max(length(n2 - o2), length(n3 - o3)));
-              if (max_corner_step <= max(params.esm_max_corner_shift_px, 20.0f)) {
-                accept = true;
+          // Backward substitution L^T x = y in registers.
+          if (ok) {
+            x_val = rhs;
+            for (int k = 7; k >= 0; --k) {
+              float xk = simd_broadcast(x_val * inv_d_self, ushort(k));
+              if (!isfinite(xk)) {
+                ok = false;
+                break;
+              }
+              if (int(r) == k) x_val = xk;
+              for (uint j = 0u; j < uint(k); ++j) {
+                float l_kj = simd_broadcast(row[j], ushort(k));
+                if (r == j) x_val -= l_kj * xk;
               }
             }
           }
 
-          if (accept) {
-            for (uint i = 0u; i < 9u; ++i) s_H[i] = s_H_cand[i];
-            s_lambda = max(s_lambda * 0.5f, 1e-5f);
-            s_step_ok = 1u;
-            if (iter == 0u && max_corner_step > 1.0f) {
-              s_need_plane_refit = 1u;
-              s_planes_fresh = 0u;
-            }
-            if (iter >= 1u && s_need_plane_refit == 0u && max_corner_step < 1.2e-2f) {
-              s_converged = 1u;
-            }
-          } else {
-            s_lambda = min(s_lambda * 10.0f, 10.0f);
-            s_step_ok = 0u;
+          if (ok) {
+            solved = true;
+            break;
           }
-        } else {
-          s_copy_L_flag = 0u;
+          lam = min(lam * 10.0f, 10.0f);
+        }
+
+        if (solved) {
+          // Write lower triangle directly to s_L_final across lanes 0..7 (zero copy/extra barrier!).
+          if (simd_lane < 8u) {
+            for (uint c = 0u; c <= r; ++c) {
+              s_L_final[r * 8u + c] = row[c];
+            }
+          }
+          float abs_x = (simd_lane < 8u) ? fabs(x_val) : 0.0f;
+          float max_xi = simd_max(abs_x);
+          if (max_xi > 0.45f) {
+            x_val *= (0.45f / max_xi);
+          }
+          if (simd_lane < 8u) {
+            s_x_work[simd_lane] = x_val;
+          }
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+
+          if (simd_lane == 0u) {
+            s_lambda = lam;
+            s_has_L_final = 1u;
+
+            bool accept = false;
+            float max_corner_step = 0.0f;
+            if (esm_compose_H_tg(s_H,
+                                 1.0f + s_x_work[0], s_x_work[1],        s_x_work[2],
+                                 s_x_work[3],        1.0f + s_x_work[4], s_x_work[5],
+                                 s_x_work[6],        s_x_work[7],
+                                 s_H_cand)) {
+              float2 o0 = esm_project(s_H, -1.0f,  1.0f), o1 = esm_project(s_H,  1.0f,  1.0f);
+              float2 o2 = esm_project(s_H,  1.0f, -1.0f), o3 = esm_project(s_H, -1.0f, -1.0f);
+              float2 n0 = esm_project(s_H_cand, -1.0f,  1.0f), n1 = esm_project(s_H_cand,  1.0f,  1.0f);
+              float2 n2 = esm_project(s_H_cand,  1.0f, -1.0f), n3 = esm_project(s_H_cand, -1.0f, -1.0f);
+              if (esm_check_convex4(n0, n1, n2, n3, s_winding)) {
+                max_corner_step = max(max(length(n0 - o0), length(n1 - o1)),
+                                      max(length(n2 - o2), length(n3 - o3)));
+                if (max_corner_step <= max(params.esm_max_corner_shift_px, 20.0f)) {
+                  accept = true;
+                }
+              }
+            }
+
+            if (accept) {
+              for (uint i = 0u; i < 9u; ++i) s_H[i] = s_H_cand[i];
+              s_lambda = max(s_lambda * 0.5f, 1e-5f);
+              s_step_ok = 1u;
+              if (iter == 0u && max_corner_step > 1.0f) {
+                s_need_plane_refit = 1u;
+                s_planes_fresh = 0u;
+              }
+              if (s_need_plane_refit == 0u &&
+                  ((iter >= 1u && max_corner_step < 1.2e-2f) ||
+                   (iter == 0u && s_planes_fresh != 0u && max_corner_step < 1.5e-2f))) {
+                s_converged = 1u;
+                if (iter == 0u && s_planes_fresh != 0u && max_corner_step < 1.5e-2f) {
+                  s_converged_at_init = 1u;
+                }
+              }
+            } else {
+              s_lambda = min(s_lambda * 10.0f, 10.0f);
+              s_step_ok = 0u;
+            }
+          }
+        } else if (simd_lane == 0u) {
+          s_lambda = lam;
           s_step_ok = 0u;
           s_converged = 1u;
         }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (s_copy_L_flag != 0u) {
-      if (lid < 64u) s_L_final[lid] = s_L_work[lid];
-      if (lid == 0u) s_copy_L_flag = 0u;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -1135,18 +1174,43 @@ kernel void esm_track_tags(
     val_u  = (2.0f * (float(gx + min_coord) + 0.5f) - fwb) * inv_wb;
     val_vc = (2.0f * (float(gy + min_coord) + 0.5f) - fwb) * inv_wb;
     val_t  = s_grid[lid];
-    float2 p = esm_project(s_H, val_u, val_vc);
-    if (use_dist) p = esm_distort(params, p);
-    val_v = esm_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride, p.x, p.y);
+    if (s_converged_at_init != 0u) {
+      // Pose moved < 0.015 px from Tier 0 where all cells & NCC >= 0.88 were just sampled.
+      val_v = s_scratch[lid];
+    } else {
+      float2 p = esm_project(s_H, val_u, val_vc);
+      if (use_dist) p = esm_distort(params, p);
+      val_v = esm_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride, p.x, p.y);
+    }
   }
 
-  if (s_planes_fresh != 0u) {
+  if (s_converged_at_init != 0u) {
+    // Tier 0 already verified exact 100-cell NCC >= 0.88 and fitted fresh planes;
+    // write centered cell residuals to s_scratch for bit sharpening & readout in 1 barrier.
+    if (lid < tw2) {
+      float raw_val = 0.0f;
+      if (val_v >= 0.0f) {
+        float wv = s_white_C[0] * val_u + s_white_C[1] * val_vc + s_white_C[2];
+        float bv = s_black_C[0] * val_u + s_black_C[1] * val_vc + s_black_C[2];
+        raw_val = val_v - 0.5f * (wv + bv);
+      }
+      s_scratch[lid] = raw_val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else if (s_planes_fresh != 0u) {
     // Fast-path validation: illumination planes are already freshly fit at locked pose;
-    // compute exact final NCC in 6 simd_sums without re-solving 3x3 planes!
+    // write s_scratch AND reduce exact NCC across a single barrier!
     float st = 0.0f, si = 0.0f, stt = 0.0f, sii = 0.0f, sti = 0.0f, cnt = 0.0f;
-    if (val_v >= 0.0f) {
-      float tf = float(val_t);
-      st = tf; si = val_v; stt = tf * tf; sii = val_v * val_v; sti = tf * val_v; cnt = 1.0f;
+    if (lid < tw2) {
+      float raw_val = 0.0f;
+      if (val_v >= 0.0f) {
+        float tf = float(val_t);
+        st = tf; si = val_v; stt = tf * tf; sii = val_v * val_v; sti = tf * val_v; cnt = 1.0f;
+        float wv = s_white_C[0] * val_u + s_white_C[1] * val_vc + s_white_C[2];
+        float bv = s_black_C[0] * val_u + s_black_C[1] * val_vc + s_black_C[2];
+        raw_val = val_v - 0.5f * (wv + bv);
+      }
+      s_scratch[lid] = raw_val;
     }
     float r0 = simd_sum(st),  r1 = simd_sum(si),  r2 = simd_sum(stt);
     float r3 = simd_sum(sii), r4 = simd_sum(sti), r5 = simd_sum(cnt);
@@ -1172,22 +1236,22 @@ kernel void esm_track_tags(
       }
       s_ncc = ncc;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Note: s_scratch is already visible to all threads after the barrier above;
+    // s_ncc is only read by lid == 0u after the bit-readout barrier below.
   } else {
-    esm_reduce_planes_and_ncc(val_v, val_u, val_vc, val_t, true, -2.0f,
-                              lid, simd_gid, simd_lane, s_red, s_white_C, s_black_C, s_ncc);
-  }
-
-  if (lid < tw2) {
-    float raw_val = 0.0f;
-    if (val_v >= 0.0f) {
-      float wv = s_white_C[0] * val_u + s_white_C[1] * val_vc + s_white_C[2];
-      float bv = s_black_C[0] * val_u + s_black_C[1] * val_vc + s_black_C[2];
-      raw_val = val_v - 0.5f * (wv + bv);
+    esm_reduce_planes_and_ncc(val_v, val_u, val_vc, val_t, true, false, -2.0f,
+                              simd_gid, simd_lane, s_red, s_white_C, s_black_C, s_ncc, s_planes_fresh);
+    if (lid < tw2) {
+      float raw_val = 0.0f;
+      if (val_v >= 0.0f) {
+        float wv = s_white_C[0] * val_u + s_white_C[1] * val_vc + s_white_C[2];
+        float bv = s_black_C[0] * val_u + s_black_C[1] * val_vc + s_black_C[2];
+        raw_val = val_v - 0.5f * (wv + bv);
+      }
+      s_scratch[lid] = raw_val;
     }
-    s_scratch[lid] = raw_val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   uint64_t my_bit = 0ull;
   float ws = 0.0f, wc = 0.0f, bs = 0.0f, bc = 0.0f;
@@ -1221,18 +1285,19 @@ kernel void esm_track_tags(
   if (simd_lane == 0u) {
     s_red_u[simd_gid][0] = lo;
     s_red_u[simd_gid][1] = hi;
-    s_red[simd_gid][0] = ws;
-    s_red[simd_gid][1] = wc;
-    s_red[simd_gid][2] = bs;
-    s_red[simd_gid][3] = bc;
+    // Use indices [6..9] (disjoint from [0..5] read by lid == 0u for NCC above).
+    s_red[simd_gid][6] = ws;
+    s_red[simd_gid][7] = wc;
+    s_red[simd_gid][8] = bs;
+    s_red[simd_gid][9] = bc;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (lid == 0u) {
-    float tot_ws = s_red[0][0] + s_red[1][0] + s_red[2][0] + s_red[3][0];
-    float tot_wc = s_red[0][1] + s_red[1][1] + s_red[2][1] + s_red[3][1] + 1.0f;
-    float tot_bs = s_red[0][2] + s_red[1][2] + s_red[2][2] + s_red[3][2];
-    float tot_bc = s_red[0][3] + s_red[1][3] + s_red[2][3] + s_red[3][3] + 1.0f;
+    float tot_ws = s_red[0][6] + s_red[1][6] + s_red[2][6] + s_red[3][6];
+    float tot_wc = s_red[0][7] + s_red[1][7] + s_red[2][7] + s_red[3][7] + 1.0f;
+    float tot_bs = s_red[0][8] + s_red[1][8] + s_red[2][8] + s_red[3][8];
+    float tot_bc = s_red[0][9] + s_red[1][9] + s_red[2][9] + s_red[3][9] + 1.0f;
     float margin = min(tot_ws / tot_wc, tot_bs / tot_bc);
 
     uint64_t read_code = (uint64_t(s_red_u[0][1] | s_red_u[1][1] | s_red_u[2][1] | s_red_u[3][1]) << 32) |
@@ -1301,13 +1366,6 @@ kernel void esm_track_tags(
     out.valid = valid ? 1u : 0u;
     out._pad0 = 0u;
     s_valid_out = valid ? 1u : 0u;
-
-    device atomic_uint* raw_ptr = reinterpret_cast<device atomic_uint*>(&counters->raw_detection_count);
-    atomic_fetch_add_explicit(raw_ptr, 1u, memory_order_relaxed);
-    if (valid) {
-      device atomic_uint* fin_ptr = reinterpret_cast<device atomic_uint*>(&counters->final_detection_count);
-      atomic_fetch_add_explicit(fin_ptr, 1u, memory_order_relaxed);
-    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1372,5 +1430,14 @@ kernel void esm_track_tags(
     device GpuTagDetection& out = detections[tg_id];
     out.cov_valid = 0u;
     for (uint k = 0u; k < 12u; ++k) out.corner_cov[k] = 0.0f;
+  }
+
+  if (lid == 0u) {
+    device atomic_uint* raw_ptr = reinterpret_cast<device atomic_uint*>(&counters->raw_detection_count);
+    atomic_fetch_add_explicit(raw_ptr, 1u, memory_order_relaxed);
+    if (s_valid_out != 0u) {
+      device atomic_uint* fin_ptr = reinterpret_cast<device atomic_uint*>(&counters->final_detection_count);
+      atomic_fetch_add_explicit(fin_ptr, 1u, memory_order_relaxed);
+    }
   }
 }

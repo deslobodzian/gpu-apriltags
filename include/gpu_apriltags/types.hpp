@@ -18,6 +18,16 @@ enum class TagFamilyId : uint32_t {
   Custom = 100,
 };
 
+// Synchronization mechanism for synchronous detect() / detect_batch() completion.
+enum class SyncWaitMode : uint32_t {
+  // Standard Metal waitUntilCompleted (0% CPU usage during GPU execution).
+  Blocking = 0,
+  // Bounded low-latency spin on per-slot MTLSharedEvent (Metal-spec-coherent
+  // GPU->CPU completion; avoids Mach wake-up jitter and falls back to blocking
+  // wait after 2 ms so GPU stalls never livelock).
+  HybridSpin = 1,
+};
+
 // Detection pipeline execution mode.
 enum class PipelineMode : uint32_t {
   // Full-frame AprilTag 3 pipeline (Stages 0-7). Default for 100% compatibility.
@@ -196,6 +206,10 @@ struct DetectorConfig {
 
   // Ring-buffer depth for pipelined asynchronous execution (1..3).
   uint32_t inflight_frames = 2;
+
+  // Synchronization wait mode for synchronous detect() / detect_batch() calls.
+  // Default Blocking preserves 0% CPU usage; HybridSpin reduces sync wake-up jitter.
+  SyncWaitMode sync_wait_mode = SyncWaitMode::Blocking;
 
   // Optional camera calibration for distortion-aware Stage 5/6 edge fitting & decoding.
   // Default model is DistortionModel::None (zero overhead, bit-compatible with uncalibrated path).

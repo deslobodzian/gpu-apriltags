@@ -140,6 +140,8 @@ struct GPU_APRILTAG_ALIGN(16) GpuFrameParams {
 
   float    esm_min_ncc;
   float    esm_max_corner_shift_px;
+  // _pad_params[0]: allowed_polarity_mask (bit 0 = standard black-border family enabled,
+  // bit 1 = reversed white-border family enabled; 0 = unset / allow both).
   uint32_t _pad_params[2];
 };
 

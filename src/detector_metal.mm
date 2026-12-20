@@ -4,13 +4,16 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "gpu_apriltags/gpu_types.h"
@@ -19,6 +22,36 @@
 #include "metal_context.hpp"
 
 namespace gpu_apriltags {
+
+namespace {
+
+constexpr NSUInteger kZeroOffsets[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+// Stack-backed small vector for K <= 8 (zero heap allocations in detect_batch for typical robotics rigs).
+template <typename T, size_t InlineCap = 8>
+class SmallBuf {
+ public:
+  explicit SmallBuf(size_t n = 0) : size_(n) {
+    if (n > InlineCap) heap_.resize(n);
+  }
+  size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0; }
+  T* data() noexcept { return (size_ <= InlineCap) ? inline_.data() : heap_.data(); }
+  const T* data() const noexcept { return (size_ <= InlineCap) ? inline_.data() : heap_.data(); }
+  T& operator[](size_t i) noexcept { return data()[i]; }
+  const T& operator[](size_t i) const noexcept { return data()[i]; }
+  T* begin() noexcept { return data(); }
+  T* end() noexcept { return data() + size_; }
+  const T* begin() const noexcept { return data(); }
+  const T* end() const noexcept { return data() + size_; }
+
+ private:
+  size_t size_ = 0;
+  std::array<T, InlineCap> inline_{};
+  std::vector<T> heap_;
+};
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // SharedImageBuffer
@@ -62,11 +95,15 @@ struct GpuAprilTagDetector::Impl {
   detail::MetalContext ctx;
   detail::GpuFamilyBuffers family_buffers;
   std::vector<TagFamilySpec> active_families;
+  uint32_t allowed_polarity_mask = 1u;
+  bool pipeline_ready = false;
 
   std::vector<std::unique_ptr<detail::GpuFrameSlot>> slots;
+  std::vector<id<MTLCommandQueue>> batch_queues;
   std::mutex slot_mutex;
   std::condition_variable slot_cv;
-  std::vector<uint32_t> free_slots;
+  std::deque<uint32_t> free_slots;  // FIFO ring for safe HybridSpin CB retirement
+  uint32_t slot_waiters = 0;
   std::atomic<uint64_t> next_frame_id{0};
 
   // Temporal ROI & Direct ESM tracking state (protected by temporal_mutex for async safety)
@@ -82,77 +119,200 @@ struct GpuAprilTagDetector::Impl {
     float    prev_white = 220.0f;
     float    prev_black = 30.0f;
     std::array<std::array<float, 2>, 4> corners{};
-    std::array<float, 9> homography{};
     std::array<std::array<float, 2>, 4> corner_vel{};
     bool has_velocity = false;
     uint64_t last_frame_id = 0;
   };
 
+  struct CameraEsmState {
+    std::vector<TrackedTagState> tracks;
+    uint32_t frames_since_refresh = 0;
+    uint32_t last_full_w = 0;
+    uint32_t last_full_h = 0;
+  };
+
   std::mutex temporal_mutex;
   std::vector<GpuRoiHintRect> last_temporal_hints;
   uint32_t temporal_frames_since_refresh = 0;
-  std::vector<TrackedTagState> esm_tracks;
-  uint32_t esm_frames_since_refresh = 0;
-  uint32_t esm_last_full_w = 0;
-  uint32_t esm_last_full_h = 0;
+  CameraEsmState single_esm;
+  std::vector<CameraEsmState> batch_esm;
+  // Reusable host scratch buffers for update_esm_tracks_from_result (zero per-frame heap allocs)
+  std::vector<uint8_t> esm_prev_used_scratch;
+  std::vector<TrackedTagState> esm_next_tracks_scratch;
 
-  uint32_t acquire_slot() {
-    std::unique_lock<std::mutex> lock(slot_mutex);
-    slot_cv.wait(lock, [&]() { return !free_slots.empty(); });
-    const uint32_t idx = free_slots.back();
-    free_slots.pop_back();
-    return idx;
+  struct AcquiredSlot {
+    uint32_t idx = 0;
+    detail::GpuFrameSlot* ptr = nullptr;
+  };
+
+  static void retire_slot_if_needed(detail::GpuFrameSlot& slot) noexcept {
+    if (slot.last_cmd_buf) {
+      if (slot.last_cmd_buf.status < MTLCommandBufferStatusCompleted) {
+        [slot.last_cmd_buf waitUntilCompleted];
+      }
+      slot.last_cmd_buf = nil;
+    }
+    slot.last_retained_input = nil;
+  }
+
+  AcquiredSlot acquire_slot() {
+    AcquiredSlot out{};
+    {
+      std::unique_lock<std::mutex> lock(slot_mutex);
+      if (free_slots.empty()) {
+        ++slot_waiters;
+        slot_cv.wait(lock, [&]() { return !free_slots.empty(); });
+        --slot_waiters;
+      }
+      out.idx = free_slots.front();
+      free_slots.pop_front();
+      out.ptr = slots[out.idx].get();
+    }
+    retire_slot_if_needed(*out.ptr);
+    return out;
   }
 
   void release_slot(uint32_t idx) noexcept {
+    bool wake = false;
     {
       std::lock_guard<std::mutex> lock(slot_mutex);
       free_slots.push_back(idx);
+      wake = (slot_waiters > 0u);
     }
-    slot_cv.notify_all();
+    if (wake) {
+      slot_cv.notify_all();
+    }
   }
 
-  std::vector<uint32_t> acquire_slots(size_t count) {
-    std::unique_lock<std::mutex> lock(slot_mutex);
-    if (slots.size() < count) {
-      const size_t old_n = slots.size();
-      slots.reserve(count);
-      for (size_t i = old_n; i < count; ++i) {
-        slots.push_back(std::make_unique<detail::GpuFrameSlot>());
-        free_slots.push_back(static_cast<uint32_t>(i));
+  id<MTLCommandQueue> batch_queue_for(size_t k) {
+    if (k == 0) return ctx.queue();
+    std::lock_guard<std::mutex> lock(slot_mutex);
+    if (batch_queues.empty()) {
+      batch_queues.push_back(ctx.queue());
+    }
+    while (batch_queues.size() <= k) {
+      id<MTLCommandQueue> q = [ctx.device() newCommandQueue];
+      batch_queues.push_back(q ? q : ctx.queue());
+    }
+    return batch_queues[k];
+  }
+
+  SmallBuf<AcquiredSlot> acquire_slots(size_t count) {
+    SmallBuf<AcquiredSlot> acquired(count);
+    const size_t min_pool =
+        (use_hybrid_spin() && count <= 4u &&
+         (config.pipeline_mode == PipelineMode::SparseMegakernel ||
+          config.roi.mode == RoiMode::DirectEsmTracking))
+            ? (count * 2u)
+            : count;
+    {
+      std::unique_lock<std::mutex> lock(slot_mutex);
+      if (slots.size() < min_pool) {
+        const size_t old_n = slots.size();
+        slots.reserve(min_pool);
+        for (size_t i = old_n; i < min_pool; ++i) {
+          slots.push_back(std::make_unique<detail::GpuFrameSlot>());
+          free_slots.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      if (free_slots.size() < count) {
+        ++slot_waiters;
+        slot_cv.wait(lock, [&]() { return free_slots.size() >= count; });
+        --slot_waiters;
+      }
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t idx = free_slots.front();
+        free_slots.pop_front();
+        acquired[i] = AcquiredSlot{idx, slots[idx].get()};
       }
     }
-    slot_cv.wait(lock, [&]() { return free_slots.size() >= count; });
-    std::vector<uint32_t> acquired;
-    acquired.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-      acquired.push_back(free_slots.back());
-      free_slots.pop_back();
+      retire_slot_if_needed(*acquired[i].ptr);
     }
     return acquired;
   }
 
-  void release_slots(const std::vector<uint32_t>& idxs) noexcept {
+  void release_slots(const SmallBuf<AcquiredSlot>& acquired) noexcept {
+    bool wake = false;
     {
       std::lock_guard<std::mutex> lock(slot_mutex);
-      for (uint32_t idx : idxs) {
-        free_slots.push_back(idx);
+      for (const auto& s : acquired) {
+        free_slots.push_back(s.idx);
       }
+      wake = (slot_waiters > 0u);
     }
-    slot_cv.notify_all();
+    if (wake) {
+      slot_cv.notify_all();
+    }
   }
 
-  // Thread-safe access to a caller-owned slot (safe even if another thread grows `slots`).
-  detail::GpuFrameSlot& get_slot(uint32_t idx) {
-    std::lock_guard<std::mutex> lock(slot_mutex);
-    return *slots[idx];
-  }
-
-  // Wait until all in-flight slots are idle and hold `slot_mutex` for exclusive reconfiguration.
+  // Wait until all in-flight slots are idle, retire any pending HybridSpin CBs, and hold slot_mutex.
   std::unique_lock<std::mutex> lock_all_slots_idle() {
     std::unique_lock<std::mutex> lock(slot_mutex);
-    slot_cv.wait(lock, [&]() { return free_slots.size() == slots.size(); });
+    if (free_slots.size() != slots.size()) {
+      ++slot_waiters;
+      slot_cv.wait(lock, [&]() { return free_slots.size() == slots.size(); });
+      --slot_waiters;
+    }
+    for (auto& s : slots) {
+      retire_slot_if_needed(*s);
+    }
     return lock;
+  }
+
+  bool use_hybrid_spin() const noexcept {
+    return config.sync_wait_mode == SyncWaitMode::HybridSpin &&
+           !config.enable_profiling &&
+           !config.capture_debug_buffers;
+  }
+
+  // Encode Metal-spec-coherent GPU->CPU completion signal via per-slot MTLSharedEvent.
+  // Metal guarantees all prior GPU writes to shared buffers are flushed to CPU-coherent
+  // memory before sync_event.signaledValue becomes visible as >= returned target.
+  uint64_t encode_hybrid_spin_signal(detail::GpuFrameSlot& slot, id<MTLCommandBuffer> cb) {
+    slot.ensure_sync_event(ctx.device());
+    const uint64_t target = ++slot.sync_event_value;
+    [cb encodeSignalEvent:slot.sync_event value:target];
+    return target;
+  }
+
+  // Bounded spin wait on per-slot MTLSharedEvent (>= target); falls back to blocking wait
+  // after 2 ms or on command buffer error. Returns true if spin completed before CB teardown.
+  static bool wait_hybrid_spin(detail::GpuFrameSlot& slot,
+                               uint64_t target,
+                               id<MTLCommandBuffer> cb,
+                               id<MTLBuffer> retained_input) {
+    id<MTLSharedEvent> ev = slot.sync_event;
+    if (!ev) {
+      [cb waitUntilCompleted];
+      slot.last_cmd_buf = nil;
+      slot.last_retained_input = nil;
+      return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    uint32_t spins = 0u;
+    while (ev.signaledValue < target) {
+      if ((++spins & 0x3FFu) == 0u) {
+        if (cb.status >= MTLCommandBufferStatusCompleted ||
+            std::chrono::steady_clock::now() >= deadline) {
+          [cb waitUntilCompleted];
+          slot.last_cmd_buf = nil;
+          slot.last_retained_input = nil;
+          return false;
+        }
+      }
+#if defined(__aarch64__)
+      __builtin_arm_yield();
+#endif
+    }
+    if (cb.status < MTLCommandBufferStatusCompleted) {
+      slot.last_cmd_buf = cb;
+      slot.last_retained_input = retained_input;
+      return true;
+    }
+    slot.last_cmd_buf = nil;
+    slot.last_retained_input = nil;
+    return false;
   }
 
   // Pre-cached Metal PSOs (zero per-frame string/hash lookups on hot path)
@@ -185,7 +345,6 @@ struct GpuAprilTagDetector::Impl {
     id<MTLComputePipelineState> quad_args = nil;
     id<MTLComputePipelineState> refine_edges = nil;
     id<MTLComputePipelineState> decode = nil;
-    id<MTLComputePipelineState> nms_args = nil;
     id<MTLComputePipelineState> nms = nil;
     id<MTLComputePipelineState> photometric = nil;
     id<MTLComputePipelineState> esm_track = nil;
@@ -226,7 +385,6 @@ struct GpuAprilTagDetector::Impl {
     pso.quad_args = ctx.pso(K::kWriteQuadsIndirectArgs);
     pso.refine_edges = ctx.pso(K::kRefineQuadEdges);
     pso.decode = ctx.pso(K::kDecodeCandidateQuads);
-    pso.nms_args = ctx.pso(K::kWriteNmsIndirectArgs);
     pso.nms = ctx.pso(K::kNmsDeduplicateDetections);
     pso.photometric = ctx.pso(K::kPhotometricRefineDetections);
     pso.esm_track = ctx.pso(K::kEsmTrackTags);
@@ -235,6 +393,7 @@ struct GpuAprilTagDetector::Impl {
     pso.sparse_ccl = ctx.pso(K::kSparseHa4BlockCcl);
     pso.sparse_stitch = ctx.pso(K::kSparseStitchAndPropose);
     pso.sram_crop = ctx.pso(K::kSramCropRefineAndDecode);
+    pipeline_ready = ctx.all_pipeline_kernels_ready();
   }
 
   explicit Impl(const DetectorConfig& cfg) : config(cfg), ctx(cfg.shader_dir) {
@@ -247,13 +406,13 @@ struct GpuAprilTagDetector::Impl {
     }
     const uint32_t ring_depth = std::clamp(config.inflight_frames, 1u, 3u);
     config.inflight_frames = ring_depth;
-    slots.reserve(ring_depth);
-    free_slots.reserve(ring_depth);
-    for (uint32_t i = 0; i < ring_depth; ++i) {
+    // HybridSpin rotates >= 2 internal slots FIFO so CB teardown overlaps next frame.
+    const uint32_t initial_slots =
+        (config.sync_wait_mode == SyncWaitMode::HybridSpin) ? std::max(ring_depth, 2u) : ring_depth;
+    slots.reserve(initial_slots);
+    for (uint32_t i = 0; i < initial_slots; ++i) {
       slots.push_back(std::make_unique<detail::GpuFrameSlot>());
-    }
-    for (uint32_t i = ring_depth; i > 0; --i) {
-      free_slots.push_back(i - 1u);
+      free_slots.push_back(i);
     }
 
     if (config.families.empty()) {
@@ -279,11 +438,20 @@ struct GpuAprilTagDetector::Impl {
             std::max(1u, static_cast<uint32_t>(std::floor(config.max_width / config.quad_decimate)));
         const uint32_t work_h =
             std::max(1u, static_cast<uint32_t>(std::floor(config.max_height / config.quad_decimate)));
+        const bool need_work_copy = (config.quad_decimate > 1.0f) || (config.quad_sigma != 0.0f);
+        const bool need_pyr2x = (config.roi.mode != RoiMode::Disabled) &&
+                                (config.quad_decimate <= 1.0f) && (work_w >= 1280u);
         for (auto& slot : slots) {
           slot->ensure_capacity(ctx.device(), config.max_width, config.max_height, work_w, work_h,
-                                config.roi.tile_size);
+                                config.roi.tile_size, need_work_copy, need_pyr2x);
         }
       }
+    }
+  }
+
+  ~Impl() {
+    for (auto& s : slots) {
+      retire_slot_if_needed(*s);
     }
   }
 
@@ -295,16 +463,19 @@ struct GpuAprilTagDetector::Impl {
     std::vector<GpuTagFamilyDesc> descs;
     std::vector<uint64_t> flat_codes;
     descs.reserve(active_families.size());
+    uint32_t pol_mask = 0u;
     for (const auto& fam : active_families) {
       const uint32_t offset = static_cast<uint32_t>(flat_codes.size());
       descs.push_back(fam.to_gpu_desc(offset));
       flat_codes.insert(flat_codes.end(), fam.codes.begin(), fam.codes.end());
+      pol_mask |= fam.reversed_border ? 2u : 1u;
     }
+    allowed_polarity_mask = (pol_mask != 0u) ? pol_mask : 1u;
     family_buffers.upload(ctx.device(), descs, flat_codes);
   }
 
   void require_pipeline_ready() const {
-    if (!ctx.all_pipeline_kernels_ready()) {
+    if (__builtin_expect(!pipeline_ready, 0)) {
       std::string list;
       for (size_t i = 0; i < ctx.missing_kernels().size(); ++i) {
         if (i > 0) list += ", ";
@@ -380,29 +551,29 @@ struct GpuAprilTagDetector::Impl {
     return 0;
   }
 
-  uint32_t try_prepare_esm_tracks(detail::GpuFrameSlot& slot,
+  uint32_t pack_esm_tracks_locked(CameraEsmState& state,
+                                  detail::GpuFrameSlot& slot,
                                   uint64_t fid,
                                   uint32_t full_w,
-                                  uint32_t full_h) {
-    std::lock_guard<std::mutex> lock(temporal_mutex);
+                                  uint32_t full_h) const {
     const bool need_keyframe =
-        esm_tracks.empty() ||
-        (esm_frames_since_refresh == 0u) ||
+        state.tracks.empty() ||
+        (state.frames_since_refresh == 0u) ||
         (config.roi.temporal_refresh_interval > 0u &&
-         esm_frames_since_refresh >= config.roi.temporal_refresh_interval) ||
-        (full_w != esm_last_full_w) ||
-        (full_h != esm_last_full_h);
+         state.frames_since_refresh >= config.roi.temporal_refresh_interval) ||
+        (full_w != state.last_full_w) ||
+        (full_h != state.last_full_h);
     if (need_keyframe) {
-      esm_frames_since_refresh = 1u;
+      state.frames_since_refresh = 1u;
       return 0u;
     }
 
-    ++esm_frames_since_refresh;
+    ++state.frames_since_refresh;
     const uint32_t count = static_cast<uint32_t>(
-        std::min<size_t>(esm_tracks.size(), std::min<size_t>(slot.max_esm_tracks, slot.max_detections)));
+        std::min<size_t>(state.tracks.size(), std::min<size_t>(slot.max_esm_tracks, slot.max_detections)));
     auto* dst = static_cast<GpuEsmTrackInput*>(slot.esm_inputs.contents);
     for (uint32_t i = 0u; i < count; ++i) {
-      const auto& tr = esm_tracks[i];
+      const auto& tr = state.tracks[i];
       GpuEsmTrackInput inp{};
       inp.tag_id = tr.tag_id;
       inp.family_id = tr.family_id;
@@ -423,30 +594,37 @@ struct GpuAprilTagDetector::Impl {
         inp.corners[2 * k + 0] = tr.corners[k][0] + dt * tr.corner_vel[k][0];
         inp.corners[2 * k + 1] = tr.corners[k][1] + dt * tr.corner_vel[k][1];
       }
-      for (int k = 0; k < 9; ++k) {
-        inp.homography[k] = tr.homography[k];
-      }
+      // Note: stage_esm_track.metal computes homography directly from corners; skip copying unused homography[9].
       dst[i] = inp;
     }
     return count;
   }
 
-  void update_esm_tracks_from_result(const DetectionResult& res,
-                                     uint64_t fid,
-                                     uint32_t full_w,
-                                     uint32_t full_h,
-                                     bool was_esm) {
-    if (config.roi.mode != RoiMode::DirectEsmTracking) return;
+  uint32_t try_prepare_esm_tracks(detail::GpuFrameSlot& slot,
+                                  uint64_t fid,
+                                  uint32_t full_w,
+                                  uint32_t full_h) {
     std::lock_guard<std::mutex> lock(temporal_mutex);
+    return pack_esm_tracks_locked(single_esm, slot, fid, full_w, full_h);
+  }
 
-    if (was_esm && !esm_tracks.empty() && fid < esm_tracks.front().last_frame_id) {
+  void update_esm_state_locked(CameraEsmState& state,
+                               const DetectionResult& res,
+                               uint64_t fid,
+                               uint32_t full_w,
+                               uint32_t full_h,
+                               bool was_esm) {
+    if (was_esm && !state.tracks.empty() && fid < state.tracks.front().last_frame_id) {
       return;
     }
 
     const float max_match_dist = std::max(120.0f, 2.5f * config.roi.esm_max_corner_shift_px);
-    std::vector<bool> prev_used(esm_tracks.size(), false);
-    std::vector<TrackedTagState> next_tracks;
-    next_tracks.reserve(res.detections.size());
+    const float max_match_dist_sq = max_match_dist * max_match_dist;
+    esm_prev_used_scratch.assign(state.tracks.size(), 0u);
+    esm_next_tracks_scratch.clear();
+    if (esm_next_tracks_scratch.capacity() < res.detections.size()) {
+      esm_next_tracks_scratch.reserve(res.detections.size());
+    }
 
     for (const auto& d : res.detections) {
       size_t fam_idx = active_families.size();
@@ -470,30 +648,31 @@ struct GpuAprilTagDetector::Impl {
       st.reversed_border = fam.reversed_border ? 1u : 0u;
       st.code_bits = fam.codes[static_cast<size_t>(d.id)];
       st.corners = d.corners;
-      st.homography = d.homography;
       st.last_frame_id = fid;
 
       // Match against previous track for constant-velocity corner prediction
-      size_t best_j = esm_tracks.size();
-      float best_dist = max_match_dist;
-      for (size_t j = 0; j < esm_tracks.size(); ++j) {
-        if (prev_used[j]) continue;
-        const auto& prev = esm_tracks[j];
+      size_t best_j = state.tracks.size();
+      float best_dist_sq = max_match_dist_sq;
+      for (size_t j = 0; j < state.tracks.size(); ++j) {
+        if (esm_prev_used_scratch[j] != 0u) continue;
+        const auto& prev = state.tracks[j];
         if (prev.tag_id != st.tag_id || prev.family_id != st.family_id) continue;
         const float pcx = 0.25f * (prev.corners[0][0] + prev.corners[1][0] +
                                    prev.corners[2][0] + prev.corners[3][0]);
         const float pcy = 0.25f * (prev.corners[0][1] + prev.corners[1][1] +
                                    prev.corners[2][1] + prev.corners[3][1]);
-        const float dist = std::hypot(d.center[0] - pcx, d.center[1] - pcy);
-        if (dist < best_dist) {
-          best_dist = dist;
+        const float dx = d.center[0] - pcx;
+        const float dy = d.center[1] - pcy;
+        const float dist_sq = dx * dx + dy * dy;
+        if (dist_sq < best_dist_sq) {
+          best_dist_sq = dist_sq;
           best_j = j;
         }
       }
 
-      if (best_j < esm_tracks.size()) {
-        prev_used[best_j] = true;
-        const auto& prev = esm_tracks[best_j];
+      if (best_j < state.tracks.size()) {
+        esm_prev_used_scratch[best_j] = 1u;
+        const auto& prev = state.tracks[best_j];
         if (fid > prev.last_frame_id) {
           const float inv_dt = 1.0f / static_cast<float>(fid - prev.last_frame_id);
           for (int k = 0; k < 4; ++k) {
@@ -507,15 +686,25 @@ struct GpuAprilTagDetector::Impl {
         }
       }
 
-      next_tracks.push_back(st);
+      esm_next_tracks_scratch.push_back(st);
     }
 
-    esm_tracks = std::move(next_tracks);
-    esm_last_full_w = full_w;
-    esm_last_full_h = full_h;
+    state.tracks.swap(esm_next_tracks_scratch);
+    state.last_full_w = full_w;
+    state.last_full_h = full_h;
     if (!was_esm) {
-      esm_frames_since_refresh = esm_tracks.empty() ? 0u : 1u;
+      state.frames_since_refresh = state.tracks.empty() ? 0u : 1u;
     }
+  }
+
+  void update_esm_tracks_from_result(const DetectionResult& res,
+                                     uint64_t fid,
+                                     uint32_t full_w,
+                                     uint32_t full_h,
+                                     bool was_esm) {
+    if (config.roi.mode != RoiMode::DirectEsmTracking) return;
+    std::lock_guard<std::mutex> lock(temporal_mutex);
+    update_esm_state_locked(single_esm, res, fid, full_w, full_h, was_esm);
   }
 
   void update_temporal_hints_from_result(const DetectionResult& res,
@@ -556,6 +745,7 @@ struct GpuAprilTagDetector::Impl {
   struct Submission {
     uint64_t frame_id = 0;
     uint32_t slot_idx = 0;
+    detail::GpuFrameSlot* slot = nullptr;
     uint32_t full_w = 0;
     uint32_t full_h = 0;
     uint32_t full_stride = 0;
@@ -564,7 +754,9 @@ struct GpuAprilTagDetector::Impl {
     uint32_t work_w = 0;
     uint32_t work_h = 0;
     bool is_esm_track = false;
+    bool allow_spin = true;
     uint32_t expected_esm_tracks = 0;
+    uint64_t spin_target = 0;  // > 0 when HybridSpin MTLSharedEvent signal was encoded
     double upload_ms = 0.0;
     // Per-stage GPU times of the stages already completed (enable_profiling only).
     bool profiled = false;
@@ -612,7 +804,9 @@ struct GpuAprilTagDetector::Impl {
     params.roi_halo_tiles = config.roi.halo_tiles;
     params.min_white_black_diff = config.min_white_black_diff;
     params.min_cluster_pixels = config.min_cluster_pixels;
-    params.max_cluster_pixels = std::min(slot.max_edge_points, 2u * (work_w + work_h));
+    // Official AprilTag 3 uses 2*(2*w + 2*h) = 4*(w + h) because 4+8-conn boundary extraction
+    // emits 2-3 edges/pixel along diagonal/large-tag borders.
+    params.max_cluster_pixels = std::min(slot.max_edge_points, 4u * (work_w + work_h));
     params.max_nmaxima = config.max_nmaxima;
     params.max_hamming = config.max_hamming;
     params.refine_edges = config.refine_edges ? 1u : 0u;
@@ -643,6 +837,10 @@ struct GpuAprilTagDetector::Impl {
     params.esm_max_iters = config.roi.esm_max_iters;
     params.esm_min_ncc = config.roi.esm_min_ncc;
     params.esm_max_corner_shift_px = config.roi.esm_max_corner_shift_px;
+    // Wave A interface contract: allowed_polarity_mask in _pad_params[0]
+    // (bit 0 = standard black-border family enabled, bit 1 = reversed white-border family enabled).
+    params._pad_params[0] = allowed_polarity_mask;
+    params._pad_params[1] = 0u;
     return params;
   }
 
@@ -733,310 +931,30 @@ struct GpuAprilTagDetector::Impl {
     return params;
   }
 
-  Submission submit_frame_sparse(id<MTLBuffer> full_gray_buf,
-                                 uint32_t full_w,
-                                 uint32_t full_h,
-                                 uint32_t full_stride,
-                                 uint32_t slot_idx,
-                                 double upload_ms,
-                                 uint64_t fid) {
-    require_pipeline_ready();
-
-    auto& slot = get_slot(slot_idx);
-    uint32_t num_pols = 1u;
-    size_t pyr_bytes = 0u;
-    uint32_t total_tmm = 0u;
-    const GpuSparseParams sp = build_sparse_params(full_w, full_h, slot, num_pols, pyr_bytes, total_tmm);
-    slot.ensure_sparse_capacity(ctx.device(), sp, num_pols, pyr_bytes, total_tmm);
-
-    const GpuFrameParams params =
-        build_sparse_frame_params(slot, sp, full_w, full_h, full_stride, fid, config.camera);
-
-    const auto wall_start = std::chrono::steady_clock::now();
-
-    // Zero shared counters directly on CPU (slot is exclusively owned until GPU completes):
-    // eliminates the entire MTLBlitCommandEncoder switch!
-    std::memset(slot.counters.contents, 0, sizeof(GpuPipelineCounters));
-
-    id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
-    if (!cb) cb = [ctx.queue() commandBuffer];
-    cb.label = @"gpu_apriltags_sparse_frame";
-
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    enc.label = @"apriltag_sparse_megakernel";
-
-    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
-
-    const bool profiling = config.enable_profiling;
-    StageTimings stage_timings{};
-    auto end_stage = [&](double StageTimings::* field) {
-      if (!profiling) return;
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
-      if (cb.status == MTLCommandBufferStatusError) {
-        std::string msg = cb.error ? std::string(cb.error.localizedDescription.UTF8String)
-                                   : "unknown Metal execution error";
-        throw std::runtime_error("Metal command buffer failed: " + msg);
-      }
-      if (cb.GPUEndTime > cb.GPUStartTime) {
-        stage_timings.*field += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-      }
-      cb = [ctx.queue() commandBuffer];
-      cb.label = @"gpu_apriltags_sparse_stage";
-      enc = [cb computeCommandEncoder];
-    };
-
-    constexpr NSUInteger kOffCrops = offsetof(GpuIndirectArgTable, crops_tg);
-    constexpr NSUInteger kOffPhotometric = offsetof(GpuIndirectArgTable, photometric_tg);
-
-    // Dispatch 1 (S1): Sparse multi-scale pyramid L0..L3 + regional noise + 4x4 tile min/max
-    [enc setComputePipelineState:pso.sparse_pyr];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBytes:&sp length:sizeof(sp) atIndex:1];
-    [enc setBuffer:full_gray_buf offset:0 atIndex:2];
-    [enc setBuffer:slot.sparse_pyr offset:0 atIndex:3];
-    [enc setBuffer:slot.sparse_tile_mm offset:0 atIndex:4];
-    [enc setBuffer:slot.sparse_region_noise offset:0 atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake(sp.lvl_blk_w[0], sp.lvl_blk_h[0], 1)
-        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    barrier();
-    end_stage(&StageTimings::roi_prefilter_ms);
-
-    // Dispatch 2 (S2a): HA4 warp-run-length CCL per 32x32 block across L0..L3
-    [enc setComputePipelineState:pso.sparse_ccl];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBytes:&sp length:sizeof(sp) atIndex:1];
-    [enc setBuffer:full_gray_buf offset:0 atIndex:2];
-    [enc setBuffer:slot.sparse_pyr offset:0 atIndex:3];
-    [enc setBuffer:slot.sparse_tile_mm offset:0 atIndex:4];
-    [enc setBuffer:slot.sparse_region_noise offset:0 atIndex:5];
-    [enc setBuffer:slot.sparse_block_active offset:0 atIndex:6];
-    [enc setBuffer:slot.sparse_border_blocks offset:0 atIndex:7];
-    [enc setBuffer:slot.sparse_border_ids offset:0 atIndex:8];
-    [enc setBuffer:slot.sparse_blobs offset:0 atIndex:9];
-    [enc setBuffer:slot.sparse_raw_crops offset:0 atIndex:10];
-    [enc setBuffer:slot.counters offset:0 atIndex:11];
-    [enc dispatchThreadgroups:MTLSizeMake(sp.total_blocks_per_pol, 1, num_pols)
-        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-    barrier();
-    end_stage(&StageTimings::threshold_ms);
-
-    // Dispatch 3 (S2b): Seam stitching + bbox merge + cross-scale dedup + crops_tg indirect args
-    [enc setComputePipelineState:pso.sparse_stitch];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBytes:&sp length:sizeof(sp) atIndex:1];
-    [enc setBuffer:slot.sparse_block_active offset:0 atIndex:2];
-    [enc setBuffer:slot.sparse_border_blocks offset:0 atIndex:3];
-    [enc setBuffer:slot.sparse_border_ids offset:0 atIndex:4];
-    [enc setBuffer:slot.sparse_blobs offset:0 atIndex:5];
-    [enc setBuffer:slot.sparse_raw_crops offset:0 atIndex:6];
-    [enc setBuffer:slot.sparse_crops offset:0 atIndex:7];
-    [enc setBuffer:slot.counters offset:0 atIndex:8];
-    [enc setBuffer:slot.indirect_args offset:0 atIndex:9];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-    barrier();
-    end_stage(&StageTimings::ccl_ms);
-
-    // Dispatch 4 (S3): <= 16 KB SRAM crop quad-fit + full-res Stage 5 refine + Stage 6 decode (MTLMathModeSafe)
-    [enc setComputePipelineState:pso.sram_crop];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:full_gray_buf offset:0 atIndex:1];
-    [enc setBuffer:slot.sparse_crops offset:0 atIndex:2];
-    [enc setBuffer:family_buffers.family_descs offset:0 atIndex:3];
-    [enc setBuffer:family_buffers.family_codes offset:0 atIndex:4];
-    [enc setBuffer:slot.detections offset:0 atIndex:5];
-    [enc setBuffer:slot.counters offset:0 atIndex:6];
-    [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                           indirectBufferOffset:kOffCrops
-                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    barrier();
-    end_stage(&StageTimings::refine_edges_ms);
-
-    // Dispatch 5 (S4): GPU NMS deduplication + photometric_tg indirect args (1 TG of 64 threads)
-    [enc setComputePipelineState:pso.nms];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.detections offset:0 atIndex:1];
-    [enc setBuffer:slot.counters offset:0 atIndex:2];
-    [enc setBuffer:slot.indirect_args offset:0 atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-
-    // Optional Stage 6.5: Single-CB Direct Interior-Edge Photometric Refinement
-    if (config.refine_photometric_interior) {
-      barrier();
-      end_stage(&StageTimings::decode_and_nms_ms);
-      [enc setComputePipelineState:pso.photometric];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:full_gray_buf offset:0 atIndex:1];
-      [enc setBuffer:family_buffers.family_descs offset:0 atIndex:2];
-      [enc setBuffer:family_buffers.family_codes offset:0 atIndex:3];
-      [enc setBuffer:slot.detections offset:0 atIndex:4];
-      [enc setBuffer:slot.counters offset:0 atIndex:5];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffPhotometric
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    }
-
-    [enc endEncoding];
-    [cb commit];
-
-    Submission sub{};
-    sub.frame_id = fid;
-    sub.slot_idx = slot_idx;
-    sub.full_w = full_w;
-    sub.full_h = full_h;
-    sub.full_stride = full_stride;
-    sub.tiles_x = sp.lvl_tile_w[0];
-    sub.tiles_y = sp.lvl_tile_h[0];
-    sub.work_w = full_w;
-    sub.work_h = full_h;
-    sub.profiled = profiling;
-    sub.stage_timings = stage_timings;
-    sub.upload_ms = upload_ms;
-    sub.submit_wall_time = wall_start;
-    sub.cmd_buf = cb;
-    sub.retained_input = full_gray_buf;
-    return sub;
-  }
-
-  Submission submit_frame(id<MTLBuffer> full_gray_buf,
-                          uint32_t full_w,
-                          uint32_t full_h,
-                          uint32_t full_stride,
-                          uint32_t slot_idx,
-                          double upload_ms,
-                          std::span<const RoiRect> external_rois,
-                          bool force_full = false,
-                          uint64_t override_fid = UINT64_MAX) {
-    require_pipeline_ready();
-
-    auto& slot = get_slot(slot_idx);
-    const uint32_t work_w = std::max(1u, static_cast<uint32_t>(std::floor(full_w / config.quad_decimate)));
-    const uint32_t work_h = std::max(1u, static_cast<uint32_t>(std::floor(full_h / config.quad_decimate)));
-    const uint32_t ts = config.roi.tile_size;
-    const uint32_t tiles_x = (work_w + ts - 1u) / ts;
-    const uint32_t tiles_y = (work_h + ts - 1u) / ts;
+  // Encode all DenseAprilTag3 stages (0-7 + optional 6.5) for ONE camera view onto an active
+  // MTLDispatchTypeSerial compute command encoder.
+  // Binds slot.frame_params ONCE at buffer(0), uses cached pso.* pointers, emits zero redundant
+  // memoryBarrierWithScope calls on tracked serial buffers, and launches NMS directly as (1,1,1).
+  void encode_dense_view(id<MTLComputeCommandEncoder> __strong & enc,
+                         id<MTLCommandBuffer> __strong & cb,
+                         detail::GpuFrameSlot& slot,
+                         id<MTLBuffer> full_gray_buf,
+                         const GpuFrameParams& params,
+                         uint32_t work_w,
+                         uint32_t work_h,
+                         uint32_t tiles_x,
+                         uint32_t tiles_y,
+                         uint32_t effective_roi_mode,
+                         bool need_work_copy,
+                         bool use_pyr2x,
+                         bool profiling,
+                         StageTimings* stage_timings) const {
     const uint32_t total_tiles = tiles_x * tiles_y;
-    const uint64_t fid =
-        (override_fid != UINT64_MAX) ? override_fid : next_frame_id.fetch_add(1u, std::memory_order_relaxed);
+    std::memcpy(slot.frame_params.contents, &params, sizeof(GpuFrameParams));
 
-    // Fast 1-kernel Direct ESM Tracking path (composes with BOTH DenseAprilTag3 and SparseMegakernel keyframes!)
-    if (!force_full && config.roi.mode == RoiMode::DirectEsmTracking &&
-        external_rois.empty() && !config.capture_debug_buffers) {
-      if (!slot.esm_inputs || !slot.detections || !slot.counters) {
-        if (config.pipeline_mode == PipelineMode::SparseMegakernel) {
-          uint32_t num_pols = 1u;
-          size_t pyr_bytes = 0u;
-          uint32_t total_tmm = 0u;
-          const GpuSparseParams sp = build_sparse_params(full_w, full_h, slot, num_pols, pyr_bytes, total_tmm);
-          slot.ensure_sparse_capacity(ctx.device(), sp, num_pols, pyr_bytes, total_tmm);
-        } else {
-          slot.ensure_capacity(ctx.device(), full_w, full_h, work_w, work_h, ts);
-        }
-      }
-      const uint32_t num_tracks = try_prepare_esm_tracks(slot, fid, full_w, full_h);
-      if (num_tracks > 0u) {
-        const GpuFrameParams params = build_frame_params(
-            slot, full_w, full_h, full_stride, work_w, work_h, full_stride,
-            tiles_x, tiles_y, GPU_APRILTAG_ROI_MODE_DIRECT_ESM, 0u, fid, config.camera);
+    // Bind buffer(0) ONCE for the entire camera pipeline!
+    [enc setBuffer:slot.frame_params offset:0 atIndex:0];
 
-        const auto wall_start = std::chrono::steady_clock::now();
-        std::memset(slot.counters.contents, 0, sizeof(GpuPipelineCounters));
-
-        id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
-        if (!cb) cb = [ctx.queue() commandBuffer];
-        cb.label = @"gpu_apriltags_esm_track";
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        enc.label = @"esm_track_1kernel";
-        id<MTLComputePipelineState> esm_pso =
-            (config.camera.model == DistortionModel::None)
-                ? (pso.esm_track_pinhole ? pso.esm_track_pinhole : ctx.require_pso(detail::KernelNames::kEsmTrackTagsPinhole))
-                : (pso.esm_track ? pso.esm_track : ctx.require_pso(detail::KernelNames::kEsmTrackTags));
-        [enc setComputePipelineState:esm_pso];
-        [enc setBytes:&params length:sizeof(params) atIndex:0];
-        [enc setBuffer:full_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:slot.esm_inputs offset:0 atIndex:2];
-        [enc setBuffer:family_buffers.family_descs offset:0 atIndex:3];
-        [enc setBuffer:slot.detections offset:0 atIndex:4];
-        [enc setBuffer:slot.counters offset:0 atIndex:5];
-        [enc setBytes:&num_tracks length:sizeof(num_tracks) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(num_tracks, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-
-        Submission sub{};
-        sub.frame_id = fid;
-        sub.slot_idx = slot_idx;
-        sub.full_w = full_w;
-        sub.full_h = full_h;
-        sub.full_stride = full_stride;
-        sub.tiles_x = tiles_x;
-        sub.tiles_y = tiles_y;
-        sub.work_w = work_w;
-        sub.work_h = work_h;
-        sub.is_esm_track = true;
-        sub.expected_esm_tracks = num_tracks;
-        sub.upload_ms = upload_ms;
-        sub.submit_wall_time = wall_start;
-        sub.cmd_buf = cb;
-        sub.retained_input = full_gray_buf;
-        return sub;
-      }
-    }
-
-    if (config.pipeline_mode == PipelineMode::SparseMegakernel && external_rois.empty() &&
-        !config.capture_debug_buffers) {
-      return submit_frame_sparse(full_gray_buf, full_w, full_h, full_stride, slot_idx, upload_ms, fid);
-    }
-
-    slot.ensure_capacity(ctx.device(), full_w, full_h, work_w, work_h, ts);
-
-    uint32_t effective_roi_mode = 0;
-    const uint32_t num_hints = build_roi_hints(slot, full_w, full_h, tiles_x, tiles_y, external_rois, effective_roi_mode);
-
-    const bool need_work_copy = (config.quad_decimate > 1.0f) || (config.quad_sigma != 0.0f);
-    const uint32_t work_stride = need_work_copy ? work_w : full_stride;
-
-    const GpuFrameParams params = build_frame_params(
-        slot, full_w, full_h, full_stride, work_w, work_h, work_stride,
-        tiles_x, tiles_y, effective_roi_mode, num_hints, fid, config.camera);
-
-    const auto wall_start = std::chrono::steady_clock::now();
-
-    id<MTLCommandBuffer> cb = [ctx.queue() commandBuffer];
-    cb.label = @"gpu_apriltags_frame";
-
-    // -----------------------------------------------------------------------
-    // Pre-Stage Blit Clear (zeros counters & indirect args ONLY on fast path;
-    // tile_mask gating eliminates full-frame thresh_img/uf_parent clears unless
-    // capture_debug_buffers needs clean inactive-tile visualization readback).
-    // -----------------------------------------------------------------------
-    {
-      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-      blit.label = @"pre_stage_clear";
-      [blit fillBuffer:slot.counters range:NSMakeRange(0, sizeof(GpuPipelineCounters)) value:0];
-      [blit fillBuffer:slot.indirect_args range:NSMakeRange(0, sizeof(GpuIndirectArgTable)) value:0];
-      if (config.capture_debug_buffers) {
-        const size_t work_px = static_cast<size_t>(work_w) * static_cast<size_t>(work_h);
-        [blit fillBuffer:slot.thresh_img range:NSMakeRange(0, work_px) value:127];
-        [blit fillBuffer:slot.uf_parent range:NSMakeRange(0, work_px * sizeof(uint32_t)) value:0xFF];
-      }
-      [blit endEncoding];
-    }
-
-    // -----------------------------------------------------------------------
-    // Single Compute Command Encoder for Stages 0–7 (zero CPU roundtrips)
-    // -----------------------------------------------------------------------
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    enc.label = @"apriltag_pipeline_0_to_7";
-
-    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
-
-    // Profiling mode: close the command buffer at each stage boundary, wait for
-    // it, and record its GPU execution time. Normal mode keeps one command buffer.
-    const bool profiling = config.enable_profiling;
-    StageTimings stage_timings{};
     auto end_stage = [&](double StageTimings::* field) {
       if (!profiling) return;
       [enc endEncoding];
@@ -1047,98 +965,78 @@ struct GpuAprilTagDetector::Impl {
                                    : "unknown Metal execution error";
         throw std::runtime_error("Metal command buffer failed: " + msg);
       }
-      if (cb.GPUEndTime > cb.GPUStartTime) {
-        stage_timings.*field += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+      if (stage_timings && cb.GPUEndTime > cb.GPUStartTime) {
+        stage_timings->*field += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
       }
-      cb = [ctx.queue() commandBuffer];
-      cb.label = @"gpu_apriltags_frame_stage";
+      cb = [ctx.queue() commandBufferWithUnretainedReferences];
+      if (!cb) cb = [ctx.queue() commandBuffer];
       enc = [cb computeCommandEncoder];
+      [enc setBuffer:slot.frame_params offset:0 atIndex:0];
     };
 
     // Stage 0a: Optional decimate / blur (or unsharp mask if quad_sigma < 0).
-    // Padded full_stride is read directly by Stage 0/1/5/6 with zero repack copy.
     id<MTLBuffer> work_gray_buf = full_gray_buf;
     if (need_work_copy) {
-      [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kDecimateAndBlur)];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:full_gray_buf offset:0 atIndex:1];
-      [enc setBuffer:slot.work_gray offset:0 atIndex:2];
+      [enc setComputePipelineState:pso.decimate];
+      id<MTLBuffer> b[] = {full_gray_buf, slot.work_gray};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
       [enc dispatchThreads:MTLSizeMake(work_w, work_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      barrier();
       work_gray_buf = slot.work_gray;
     }
 
     // Stage 0b: Feasible-region tile scorer (Normalized Multi-Scale Macro Structure Tensor)
     if (effective_roi_mode == GPU_APRILTAG_ROI_MODE_AUTO_TILE) {
-      const bool use_pyr2x = (config.quad_decimate <= 1.0f) && (work_w >= 1280u) &&
-                             ((work_w % 4u) == 0u) && ((work_h % 4u) == 0u) && ((work_stride % 4u) == 0u);
       if (use_pyr2x) {
-        [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiPyr2xDownsample)];
-        [enc setBytes:&params length:sizeof(params) atIndex:0];
-        [enc setBuffer:work_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:slot.roi_half_gray offset:0 atIndex:2];
+        [enc setComputePipelineState:pso.roi_pyr2x];
+        id<MTLBuffer> b1[] = {work_gray_buf, slot.roi_half_gray};
+        [enc setBuffers:b1 offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
         [enc dispatchThreads:MTLSizeMake(work_w / 4u, work_h / 4u, 1)
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        barrier();
 
-        [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiScoreTilesPyr2x)];
-        [enc setBytes:&params length:sizeof(params) atIndex:0];
-        [enc setBuffer:slot.roi_half_gray offset:0 atIndex:1];
-        [enc setBuffer:slot.tile_mask_raw offset:0 atIndex:2];
-        [enc setBuffer:slot.roi_tensor_a offset:0 atIndex:3];
+        [enc setComputePipelineState:pso.roi_score_pyr2x];
+        id<MTLBuffer> b2[] = {slot.roi_half_gray, slot.tile_mask_raw, slot.roi_tensor_a};
+        [enc setBuffers:b2 offsets:kZeroOffsets withRange:NSMakeRange(1, 3)];
         [enc dispatchThreadgroups:MTLSizeMake(tiles_x, tiles_y, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-        barrier();
       } else {
-        [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiScoreTiles)];
-        [enc setBytes:&params length:sizeof(params) atIndex:0];
-        [enc setBuffer:work_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:slot.tile_mask_raw offset:0 atIndex:2];
-        [enc setBuffer:slot.roi_tensor_a offset:0 atIndex:3];
+        [enc setComputePipelineState:pso.roi_score];
+        id<MTLBuffer> b[] = {work_gray_buf, slot.tile_mask_raw, slot.roi_tensor_a};
+        [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 3)];
         [enc dispatchThreadgroups:MTLSizeMake(tiles_x, tiles_y, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-        barrier();
       }
 
-      [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiTensorPoolH)];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:slot.roi_tensor_a offset:0 atIndex:1];
-      [enc setBuffer:slot.roi_tensor_b offset:0 atIndex:2];
+      [enc setComputePipelineState:pso.roi_pool_h];
+      id<MTLBuffer> bh[] = {slot.roi_tensor_a, slot.roi_tensor_b};
+      [enc setBuffers:bh offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
       [enc dispatchThreads:MTLSizeMake(tiles_x, tiles_y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      barrier();
 
-      [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiTensorPoolVGate)];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:slot.roi_tensor_b offset:0 atIndex:1];
-      [enc setBuffer:slot.tile_mask_raw offset:0 atIndex:2];
+      [enc setComputePipelineState:pso.roi_pool_v];
+      id<MTLBuffer> bv[] = {slot.roi_tensor_b, slot.tile_mask_raw};
+      [enc setBuffers:bv offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
       [enc dispatchThreads:MTLSizeMake(tiles_x, tiles_y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      barrier();
     } else {
       // Disabled, TemporalTracking, or ExternalMask (zero image reads)
-      [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiRasterMask)];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:slot.roi_hints offset:0 atIndex:1];
-      [enc setBuffer:slot.tile_mask_raw offset:0 atIndex:2];
+      [enc setComputePipelineState:pso.roi_raster];
+      id<MTLBuffer> br[] = {slot.roi_hints, slot.tile_mask_raw};
+      [enc setBuffers:br offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
       [enc dispatchThreads:MTLSizeMake(tiles_x, tiles_y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      barrier();
     }
 
     // Stage 0c: Halo dilation & SIMD compaction
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiDilateAndCompact)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.tile_mask_raw offset:0 atIndex:1];
-    [enc setBuffer:slot.tile_mask offset:0 atIndex:2];
-    [enc setBuffer:slot.active_tile_list offset:0 atIndex:3];
-    [enc setBuffer:slot.counters offset:0 atIndex:4];
+    [enc setComputePipelineState:pso.roi_dilate];
+    {
+      id<MTLBuffer> b[] = {slot.tile_mask_raw, slot.tile_mask, slot.active_tile_list, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 4)];
+    }
     [enc dispatchThreadgroups:MTLSizeMake((total_tiles + 255u) / 256u, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    barrier();
 
     // Stage 0d: Write active_tiles_tg indirect args (offset 0)
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRoiWriteIndirectArgs)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.counters offset:0 atIndex:1];
-    [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
+    [enc setComputePipelineState:pso.roi_args];
+    {
+      id<MTLBuffer> b[] = {slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
+    }
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    barrier();
     end_stage(&StageTimings::roi_prefilter_ms);
 
     constexpr NSUInteger kOffActiveTiles = offsetof(GpuIndirectArgTable, active_tiles_tg);
@@ -1150,94 +1048,72 @@ struct GpuAprilTagDetector::Impl {
     constexpr NSUInteger kOffEdgeScanHiT = offsetof(GpuIndirectArgTable, edge_scan_hi_t_tg);
     constexpr NSUInteger kOffClusters = offsetof(GpuIndirectArgTable, clusters_tg);
     constexpr NSUInteger kOffQuads = offsetof(GpuIndirectArgTable, quads_tg);
-    constexpr NSUInteger kOffNms = offsetof(GpuIndirectArgTable, nms_tg);
     constexpr NSUInteger kOffPhotometric = offsetof(GpuIndirectArgTable, photometric_tg);
 
     // Stage 1 + 2a (Fused): 16x16 adaptive threshold + tile-local SRAM Union-Find
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kThresholdAndCclTileLocalUf)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:work_gray_buf offset:0 atIndex:1];
-    [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
-    [enc setBuffer:slot.thresh_img offset:0 atIndex:3];
-    [enc setBuffer:slot.uf_parent offset:0 atIndex:4];
-    [enc setBuffer:slot.uf_size offset:0 atIndex:5];
-    [enc setBuffer:slot.root_to_blob offset:0 atIndex:6];
+    [enc setComputePipelineState:pso.thresh_ccl];
+    {
+      id<MTLBuffer> b[] = {work_gray_buf, slot.active_tile_list, slot.thresh_img,
+                           slot.uf_parent, slot.uf_size, slot.root_to_blob};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 6)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    barrier();
     end_stage(&StageTimings::threshold_ms);
 
     // Stage 2b: Tile-seam atomic_min stitch (tile_mask gated)
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kCclSeamStitch)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.thresh_img offset:0 atIndex:1];
-    [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
-    [enc setBuffer:slot.uf_parent offset:0 atIndex:3];
-    [enc setBuffer:slot.tile_mask offset:0 atIndex:4];
+    [enc setComputePipelineState:pso.ccl_seam];
+    {
+      id<MTLBuffer> b[] = {slot.thresh_img, slot.active_tile_list, slot.uf_parent, slot.tile_mask};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 4)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    barrier();
 
     // Stage 2c: Path compression & SIMD-coalesced root counting
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kCclFlattenAndCount)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.active_tile_list offset:0 atIndex:1];
-    [enc setBuffer:slot.uf_parent offset:0 atIndex:2];
-    [enc setBuffer:slot.uf_size offset:0 atIndex:3];
+    [enc setComputePipelineState:pso.ccl_flatten];
+    {
+      id<MTLBuffer> b[] = {slot.active_tile_list, slot.uf_parent, slot.uf_size};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 3)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    barrier();
 
     // Stage 2d: Blob filtering & dense 16-bit ID compaction
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kCclCompactBlobs)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.active_tile_list offset:0 atIndex:1];
-    [enc setBuffer:slot.uf_parent offset:0 atIndex:2];
-    [enc setBuffer:slot.uf_size offset:0 atIndex:3];
-    [enc setBuffer:slot.root_to_blob offset:0 atIndex:4];
-    [enc setBuffer:slot.counters offset:0 atIndex:5];
+    [enc setComputePipelineState:pso.ccl_compact];
+    {
+      id<MTLBuffer> b[] = {slot.active_tile_list, slot.uf_parent, slot.uf_size,
+                           slot.root_to_blob, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 5)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    barrier();
     end_stage(&StageTimings::ccl_ms);
 
     // Stage 3a: Boundary edge extraction (tile_mask gated)
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kExtractBoundaryEdges)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.thresh_img offset:0 atIndex:1];
-    [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
-    [enc setBuffer:slot.uf_parent offset:0 atIndex:3];
-    [enc setBuffer:slot.root_to_blob offset:0 atIndex:4];
-    [enc setBuffer:slot.edge_points offset:0 atIndex:5];
-    [enc setBuffer:slot.sort_keys_a offset:0 atIndex:6];
-    [enc setBuffer:slot.sort_vals_a offset:0 atIndex:7];
-    [enc setBuffer:slot.counters offset:0 atIndex:8];
-    [enc setBuffer:slot.tile_mask offset:0 atIndex:9];
+    [enc setComputePipelineState:pso.extract_edges];
+    {
+      id<MTLBuffer> b[] = {slot.thresh_img, slot.active_tile_list, slot.uf_parent, slot.root_to_blob,
+                           slot.edge_points, slot.sort_keys_a, slot.sort_vals_a, slot.counters, slot.tile_mask};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 9)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffActiveTiles
                           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    barrier();
 
     // Stage 3b-0: Write adaptive edge_sort indirect args
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kWriteEdgeSortIndirectArgs)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.counters offset:0 atIndex:1];
-    [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
+    [enc setComputePipelineState:pso.edge_args];
+    {
+      id<MTLBuffer> b[] = {slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
+    }
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    barrier();
 
     // Stage 3b: Adaptive 8-bit GPU Radix Sort (shifts 0, 16, 8, 24).
-    // Passes 0 & 1 sort the low bytes of bmax & bmin (ping-pong a->b->a).
-    // Passes 2 & 3 sort the high bytes of bmax & bmin and launch 0 TGs whenever valid_blob_count <= 255!
-    id<MTLComputePipelineState> pso_hist = ctx.require_pso(detail::KernelNames::kRadixSortHistogram);
-    id<MTLComputePipelineState> pso_scan_b = ctx.require_pso(detail::KernelNames::kRadixSortScanBuckets);
-    id<MTLComputePipelineState> pso_scan_t = ctx.require_pso(detail::KernelNames::kRadixSortScanTotals);
-    id<MTLComputePipelineState> pso_scat = ctx.require_pso(detail::KernelNames::kRadixSortScatter);
-
     constexpr uint32_t kPassShifts[4] = {0u, 16u, 8u, 24u};
     for (uint32_t pass = 0u; pass < 4u; ++pass) {
       const uint32_t shift = kPassShifts[pass];
@@ -1251,193 +1127,456 @@ struct GpuAprilTagDetector::Impl {
       id<MTLBuffer> keys_out = even ? slot.sort_keys_b : slot.sort_keys_a;
       id<MTLBuffer> vals_out = even ? slot.sort_vals_b : slot.sort_vals_a;
 
-      [enc setComputePipelineState:pso_hist];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
+      [enc setComputePipelineState:pso.radix_hist];
       [enc setBytes:&shift length:sizeof(shift) atIndex:1];
-      [enc setBuffer:slot.counters offset:0 atIndex:2];
-      [enc setBuffer:keys_in offset:0 atIndex:3];
-      [enc setBuffer:slot.radix_hist offset:0 atIndex:4];
+      {
+        id<MTLBuffer> b[] = {slot.counters, keys_in, slot.radix_hist};
+        [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 3)];
+      }
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                              indirectBufferOffset:off_blocks
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      barrier();
 
-      [enc setComputePipelineState:pso_scan_b];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.radix_hist offset:0 atIndex:2];
-      [enc setBuffer:slot.radix_bucket_totals offset:0 atIndex:3];
+      [enc setComputePipelineState:pso.radix_scan_b];
+      {
+        id<MTLBuffer> b[] = {slot.counters, slot.radix_hist, slot.radix_bucket_totals};
+        [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 3)];
+      }
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                              indirectBufferOffset:off_scan_b
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      barrier();
 
-      [enc setComputePipelineState:pso_scan_t];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
+      [enc setComputePipelineState:pso.radix_scan_t];
+      // counters already at index 1; bind radix_bucket_totals at index 2.
       [enc setBuffer:slot.radix_bucket_totals offset:0 atIndex:2];
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                              indirectBufferOffset:off_scan_t
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      barrier();
 
-      [enc setComputePipelineState:pso_scat];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
+      [enc setComputePipelineState:pso.radix_scat];
       [enc setBytes:&shift length:sizeof(shift) atIndex:1];
-      [enc setBuffer:slot.counters offset:0 atIndex:2];
-      [enc setBuffer:keys_in offset:0 atIndex:3];
-      [enc setBuffer:vals_in offset:0 atIndex:4];
-      [enc setBuffer:slot.radix_hist offset:0 atIndex:5];
-      [enc setBuffer:slot.radix_bucket_totals offset:0 atIndex:6];
-      [enc setBuffer:keys_out offset:0 atIndex:7];
-      [enc setBuffer:vals_out offset:0 atIndex:8];
+      {
+        id<MTLBuffer> b[] = {slot.counters, keys_in, vals_in, slot.radix_hist,
+                             slot.radix_bucket_totals, keys_out, vals_out};
+        [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 7)];
+      }
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                              indirectBufferOffset:off_blocks
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      barrier();
     }
 
     // Stage 3c-1..5: Run-length cluster span detection & compaction
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kClusterCountBlockRuns)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.counters offset:0 atIndex:1];
-    [enc setBuffer:slot.sort_keys_a offset:0 atIndex:2];
-    [enc setBuffer:slot.radix_hist offset:0 atIndex:3];
+    [enc setComputePipelineState:pso.cluster_cnt];
+    {
+      id<MTLBuffer> b[] = {slot.counters, slot.sort_keys_a, slot.radix_hist};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 3)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffEdgeSort
                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    barrier();
 
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kClusterScanBlockRuns)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.counters offset:0 atIndex:1];
+    [enc setComputePipelineState:pso.cluster_scan];
+    // counters already at index 1; bind radix_hist at index 2.
     [enc setBuffer:slot.radix_hist offset:0 atIndex:2];
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffEdgeScanT
                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    barrier();
 
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kClusterWriteRunBounds)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.counters offset:0 atIndex:1];
-    [enc setBuffer:slot.sort_keys_a offset:0 atIndex:2];
-    [enc setBuffer:slot.radix_hist offset:0 atIndex:3];
-    [enc setBuffer:slot.sort_keys_b offset:0 atIndex:4];
+    [enc setComputePipelineState:pso.cluster_bounds];
+    {
+      id<MTLBuffer> b[] = {slot.sort_keys_a, slot.radix_hist, slot.sort_keys_b};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 3)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffEdgeSort
                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    barrier();
 
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kClusterFilterAndCompact)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.sort_keys_a offset:0 atIndex:1];
-    [enc setBuffer:slot.radix_hist offset:0 atIndex:2];
-    [enc setBuffer:slot.sort_keys_b offset:0 atIndex:3];
-    [enc setBuffer:slot.cluster_spans offset:0 atIndex:4];
-    [enc setBuffer:slot.counters offset:0 atIndex:5];
+    [enc setComputePipelineState:pso.cluster_flt];
+    {
+      id<MTLBuffer> b[] = {slot.sort_keys_a, slot.radix_hist, slot.sort_keys_b,
+                           slot.cluster_spans, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 5)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffEdgeSort
                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    barrier();
 
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kWriteClustersIndirectArgs)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.counters offset:0 atIndex:1];
-    [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
+    [enc setComputePipelineState:pso.cluster_args];
+    {
+      id<MTLBuffer> b[] = {slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
+    }
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    barrier();
     end_stage(&StageTimings::edge_extract_and_sort_ms);
 
     // Stage 4a: Line fitting & quad extraction (1 TG per valid cluster)
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kFitQuadsPerCluster)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.cluster_spans offset:0 atIndex:1];
-    [enc setBuffer:slot.sort_vals_a offset:0 atIndex:2];
-    [enc setBuffer:slot.edge_points offset:0 atIndex:3];
-    [enc setBuffer:slot.candidate_quads offset:0 atIndex:4];
-    [enc setBuffer:slot.counters offset:0 atIndex:5];
+    [enc setComputePipelineState:pso.fit_quads];
+    {
+      id<MTLBuffer> b[] = {slot.cluster_spans, slot.sort_vals_a, slot.edge_points,
+                           slot.candidate_quads, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 5)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffClusters
                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    barrier();
 
-    // Stage 4b: Write quads_tg indirect args (offset 48)
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kWriteQuadsIndirectArgs)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.counters offset:0 atIndex:1];
-    [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
+    // Stage 4b: Write quads_tg indirect args
+    [enc setComputePipelineState:pso.quad_args];
+    {
+      id<MTLBuffer> b[] = {slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 2)];
+    }
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    barrier();
     end_stage(&StageTimings::quad_fit_ms);
 
     // Stage 5: Optional full-res subpixel gradient edge refinement
     if (params.refine_edges != 0u) {
-      [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kRefineQuadEdges)];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:full_gray_buf offset:0 atIndex:1];
-      [enc setBuffer:slot.candidate_quads offset:0 atIndex:2];
-      [enc setBuffer:slot.counters offset:0 atIndex:3];
+      [enc setComputePipelineState:pso.refine_edges];
+      {
+        id<MTLBuffer> b[] = {full_gray_buf, slot.candidate_quads, slot.counters};
+        [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 3)];
+      }
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                              indirectBufferOffset:kOffQuads
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-      barrier();
       end_stage(&StageTimings::refine_edges_ms);
     }
 
     // Stage 6a: Homography, gray-model bit sampling & parallel Hamming decode
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kDecodeCandidateQuads)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:full_gray_buf offset:0 atIndex:1];
-    [enc setBuffer:slot.candidate_quads offset:0 atIndex:2];
-    [enc setBuffer:family_buffers.family_descs offset:0 atIndex:3];
-    [enc setBuffer:family_buffers.family_codes offset:0 atIndex:4];
-    [enc setBuffer:slot.detections offset:0 atIndex:5];
-    [enc setBuffer:slot.counters offset:0 atIndex:6];
+    [enc setComputePipelineState:pso.decode];
+    {
+      id<MTLBuffer> b[] = {full_gray_buf, slot.candidate_quads, family_buffers.family_descs,
+                           family_buffers.family_codes, slot.detections, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 6)];
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                            indirectBufferOffset:kOffQuads
                           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    barrier();
 
-    // Stage 6b: Write nms_tg indirect args (offset 64)
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kWriteNmsIndirectArgs)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.counters offset:0 atIndex:1];
-    [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    barrier();
-
-    // Stage 7: GPU NMS deduplication (also writes photometric_tg indirect args)
-    [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kNmsDeduplicateDetections)];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-    [enc setBuffer:slot.detections offset:0 atIndex:1];
-    [enc setBuffer:slot.counters offset:0 atIndex:2];
-    [enc setBuffer:slot.indirect_args offset:0 atIndex:3];
-    [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                           indirectBufferOffset:kOffNms
-                          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    // Stage 7: GPU NMS deduplication launched directly (1 TG of 64 threads, matching Sparse;
+    // eliminates write_nms_indirect_args dispatch and unconditionally populates photometric_tg).
+    [enc setComputePipelineState:pso.nms];
+    {
+      id<MTLBuffer> b[] = {slot.detections, slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 3)];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
     // Stage 6.5 (optional): Single-CB Direct Interior-Edge Photometric Refinement
     if (params.refine_photometric_interior != 0u) {
-      barrier();
       end_stage(&StageTimings::decode_and_nms_ms);
-      [enc setComputePipelineState:ctx.require_pso(detail::KernelNames::kPhotometricRefineDetections)];
-      [enc setBytes:&params length:sizeof(params) atIndex:0];
-      [enc setBuffer:full_gray_buf offset:0 atIndex:1];
-      [enc setBuffer:family_buffers.family_descs offset:0 atIndex:2];
-      [enc setBuffer:family_buffers.family_codes offset:0 atIndex:3];
-      [enc setBuffer:slot.detections offset:0 atIndex:4];
-      [enc setBuffer:slot.counters offset:0 atIndex:5];
+      [enc setComputePipelineState:pso.photometric];
+      {
+        id<MTLBuffer> b[] = {full_gray_buf, family_buffers.family_descs, family_buffers.family_codes,
+                             slot.detections, slot.counters};
+        [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 5)];
+      }
+      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
+                             indirectBufferOffset:kOffPhotometric
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+  }
+
+  Submission submit_frame_sparse(id<MTLBuffer> full_gray_buf,
+                                 uint32_t full_w,
+                                 uint32_t full_h,
+                                 uint32_t full_stride,
+                                 const AcquiredSlot& acq,
+                                 double upload_ms,
+                                 uint64_t fid,
+                                 bool allow_spin = true) {
+    require_pipeline_ready();
+
+    auto& slot = *acq.ptr;
+    uint32_t num_pols = 1u;
+    size_t pyr_bytes = 0u;
+    uint32_t total_tmm = 0u;
+    const GpuSparseParams sp = build_sparse_params(full_w, full_h, slot, num_pols, pyr_bytes, total_tmm);
+    slot.ensure_sparse_capacity(ctx.device(), sp, num_pols, pyr_bytes, total_tmm);
+
+    const GpuFrameParams params =
+        build_sparse_frame_params(slot, sp, full_w, full_h, full_stride, fid, config.camera);
+
+    const auto wall_start = std::chrono::steady_clock::now();
+
+    std::memset(slot.counters.contents, 0, sizeof(GpuPipelineCounters));
+    std::memcpy(slot.frame_params.contents, &params, sizeof(GpuFrameParams));
+    std::memcpy(static_cast<uint8_t*>(slot.frame_params.contents) + detail::GpuFrameSlot::kSparseParamsOffset,
+                &sp, sizeof(GpuSparseParams));
+
+    id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
+    if (!cb) cb = [ctx.queue() commandBuffer];
+    const bool profiling = config.enable_profiling;
+    if (profiling) cb.label = @"gpu_apriltags_sparse_frame";
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (profiling) enc.label = @"apriltag_sparse_megakernel";
+
+    // Hoist buffer(0) = GpuFrameParams and buffer(1) = GpuSparseParams once across S1..S2b!
+    [enc setBuffer:slot.frame_params offset:0 atIndex:0];
+    [enc setBuffer:slot.frame_params offset:detail::GpuFrameSlot::kSparseParamsOffset atIndex:1];
+
+    StageTimings stage_timings{};
+    auto end_stage = [&](double StageTimings::* field, bool rebind_sp) {
+      if (!profiling) return;
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status == MTLCommandBufferStatusError) {
+        std::string msg = cb.error ? std::string(cb.error.localizedDescription.UTF8String)
+                                   : "unknown Metal execution error";
+        throw std::runtime_error("Metal command buffer failed: " + msg);
+      }
+      if (cb.GPUEndTime > cb.GPUStartTime) {
+        stage_timings.*field += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+      }
+      cb = [ctx.queue() commandBufferWithUnretainedReferences];
+      if (!cb) cb = [ctx.queue() commandBuffer];
+      enc = [cb computeCommandEncoder];
+      [enc setBuffer:slot.frame_params offset:0 atIndex:0];
+      if (rebind_sp) {
+        [enc setBuffer:slot.frame_params offset:detail::GpuFrameSlot::kSparseParamsOffset atIndex:1];
+      }
+    };
+
+    constexpr NSUInteger kOffCrops = offsetof(GpuIndirectArgTable, crops_tg);
+    constexpr NSUInteger kOffPhotometric = offsetof(GpuIndirectArgTable, photometric_tg);
+
+    // Dispatch 1 (S1): Sparse multi-scale pyramid L0..L3 + regional noise + 4x4 tile min/max
+    [enc setComputePipelineState:pso.sparse_pyr];
+    {
+      id<MTLBuffer> b[] = {full_gray_buf, slot.sparse_pyr, slot.sparse_tile_mm, slot.sparse_region_noise};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 4)];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(sp.lvl_blk_w[0], sp.lvl_blk_h[0], 1)
+        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    end_stage(&StageTimings::roi_prefilter_ms, true);
+
+    // Dispatch 2 (S2a): HA4 warp-run-length CCL per 32x32 block across L0..L3
+    // Buffers 0..5 already bound (unless profiling restarted encoder).
+    [enc setComputePipelineState:pso.sparse_ccl];
+    if (profiling) {
+      id<MTLBuffer> b[] = {full_gray_buf, slot.sparse_pyr, slot.sparse_tile_mm, slot.sparse_region_noise};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 4)];
+    }
+    {
+      id<MTLBuffer> b[] = {slot.sparse_block_active, slot.sparse_border_blocks, slot.sparse_border_ids,
+                           slot.sparse_blobs, slot.sparse_raw_crops, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(6, 6)];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(sp.total_blocks_per_pol, 1, num_pols)
+        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    end_stage(&StageTimings::threshold_ms, true);
+
+    // Dispatch 3 (S2b): Seam stitching + bbox merge + cross-scale dedup + crops_tg indirect args
+    [enc setComputePipelineState:pso.sparse_stitch];
+    {
+      id<MTLBuffer> b[] = {slot.sparse_block_active, slot.sparse_border_blocks, slot.sparse_border_ids,
+                           slot.sparse_blobs, slot.sparse_raw_crops, slot.sparse_crops,
+                           slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 8)];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+    end_stage(&StageTimings::ccl_ms, false);
+
+    // Dispatch 4 (S3): <= 16 KB SRAM crop quad-fit + full-res Stage 5 refine + Stage 6 decode
+    [enc setComputePipelineState:pso.sram_crop];
+    {
+      id<MTLBuffer> b[] = {full_gray_buf, slot.sparse_crops, family_buffers.family_descs,
+                           family_buffers.family_codes, slot.detections, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 6)];
+    }
+    [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
+                           indirectBufferOffset:kOffCrops
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    end_stage(&StageTimings::refine_edges_ms, false);
+
+    // Dispatch 5 (S4): GPU NMS deduplication + photometric_tg indirect args (1 TG of 64 threads)
+    [enc setComputePipelineState:pso.nms];
+    {
+      id<MTLBuffer> b[] = {slot.detections, slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 3)];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+    // Optional Stage 6.5: Single-CB Direct Interior-Edge Photometric Refinement
+    if (config.refine_photometric_interior) {
+      end_stage(&StageTimings::decode_and_nms_ms, false);
+      [enc setComputePipelineState:pso.photometric];
+      {
+        id<MTLBuffer> b[] = {full_gray_buf, family_buffers.family_descs, family_buffers.family_codes,
+                             slot.detections, slot.counters};
+        [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(1, 5)];
+      }
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                              indirectBufferOffset:kOffPhotometric
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     [enc endEncoding];
+    const bool spin = allow_spin && use_hybrid_spin();
+    const uint64_t spin_target = spin ? encode_hybrid_spin_signal(slot, cb) : 0u;
     [cb commit];
 
     Submission sub{};
     sub.frame_id = fid;
-    sub.slot_idx = slot_idx;
+    sub.slot_idx = acq.idx;
+    sub.slot = acq.ptr;
+    sub.full_w = full_w;
+    sub.full_h = full_h;
+    sub.full_stride = full_stride;
+    sub.tiles_x = sp.lvl_tile_w[0];
+    sub.tiles_y = sp.lvl_tile_h[0];
+    sub.work_w = full_w;
+    sub.work_h = full_h;
+    sub.allow_spin = allow_spin;
+    sub.spin_target = spin_target;
+    sub.profiled = profiling;
+    sub.stage_timings = stage_timings;
+    sub.upload_ms = upload_ms;
+    sub.submit_wall_time = wall_start;
+    sub.cmd_buf = cb;
+    sub.retained_input = full_gray_buf;
+    return sub;
+  }
+
+  Submission submit_frame(id<MTLBuffer> full_gray_buf,
+                          uint32_t full_w,
+                          uint32_t full_h,
+                          uint32_t full_stride,
+                          const AcquiredSlot& acq,
+                          double upload_ms,
+                          std::span<const RoiRect> external_rois,
+                          bool force_full = false,
+                          uint64_t override_fid = UINT64_MAX,
+                          bool allow_spin = true) {
+    require_pipeline_ready();
+
+    auto& slot = *acq.ptr;
+    const uint32_t work_w = std::max(1u, static_cast<uint32_t>(std::floor(full_w / config.quad_decimate)));
+    const uint32_t work_h = std::max(1u, static_cast<uint32_t>(std::floor(full_h / config.quad_decimate)));
+    const uint32_t ts = config.roi.tile_size;
+    const uint32_t tiles_x = (work_w + ts - 1u) / ts;
+    const uint32_t tiles_y = (work_h + ts - 1u) / ts;
+    const uint64_t fid =
+        (override_fid != UINT64_MAX) ? override_fid : next_frame_id.fetch_add(1u, std::memory_order_relaxed);
+
+    // Fast 1-kernel Direct ESM Tracking path (composes with BOTH DenseAprilTag3 and SparseMegakernel keyframes!)
+    if (!force_full && config.roi.mode == RoiMode::DirectEsmTracking &&
+        external_rois.empty() && !config.capture_debug_buffers) {
+      slot.ensure_esm_capacity(ctx.device());
+      const uint32_t num_tracks = try_prepare_esm_tracks(slot, fid, full_w, full_h);
+      if (num_tracks > 0u) {
+        const GpuFrameParams params = build_frame_params(
+            slot, full_w, full_h, full_stride, work_w, work_h, full_stride,
+            tiles_x, tiles_y, GPU_APRILTAG_ROI_MODE_DIRECT_ESM, 0u, fid, config.camera);
+
+        const auto wall_start = std::chrono::steady_clock::now();
+        std::memset(slot.counters.contents, 0, sizeof(GpuPipelineCounters));
+        std::memcpy(slot.frame_params.contents, &params, sizeof(GpuFrameParams));
+
+        id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
+        if (!cb) cb = [ctx.queue() commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputePipelineState> esm_pso =
+            (config.camera.model == DistortionModel::None) ? pso.esm_track_pinhole : pso.esm_track;
+        [enc setComputePipelineState:esm_pso];
+        {
+          id<MTLBuffer> b[] = {slot.frame_params, full_gray_buf, slot.esm_inputs,
+                               family_buffers.family_descs, slot.detections, slot.counters};
+          [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(0, 6)];
+        }
+        [enc setBytes:&num_tracks length:sizeof(num_tracks) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(num_tracks, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        const bool spin = allow_spin && use_hybrid_spin();
+        const uint64_t spin_target = spin ? encode_hybrid_spin_signal(slot, cb) : 0u;
+        [cb commit];
+
+        Submission sub{};
+        sub.frame_id = fid;
+        sub.slot_idx = acq.idx;
+        sub.slot = acq.ptr;
+        sub.full_w = full_w;
+        sub.full_h = full_h;
+        sub.full_stride = full_stride;
+        sub.tiles_x = tiles_x;
+        sub.tiles_y = tiles_y;
+        sub.work_w = work_w;
+        sub.work_h = work_h;
+        sub.is_esm_track = true;
+        sub.allow_spin = allow_spin;
+        sub.expected_esm_tracks = num_tracks;
+        sub.spin_target = spin_target;
+        sub.upload_ms = upload_ms;
+        sub.submit_wall_time = wall_start;
+        sub.cmd_buf = cb;
+        sub.retained_input = full_gray_buf;
+        return sub;
+      }
+    }
+
+    if (config.pipeline_mode == PipelineMode::SparseMegakernel && external_rois.empty() &&
+        !config.capture_debug_buffers) {
+      return submit_frame_sparse(full_gray_buf, full_w, full_h, full_stride, acq, upload_ms, fid, allow_spin);
+    }
+
+    const bool need_work_copy = (config.quad_decimate > 1.0f) || (config.quad_sigma != 0.0f);
+    const uint32_t work_stride = need_work_copy ? work_w : full_stride;
+
+    // Ensure baseline dense buffers (with lazy work_gray only when needed).
+    slot.ensure_capacity(ctx.device(), full_w, full_h, work_w, work_h, ts, need_work_copy, false);
+
+    uint32_t effective_roi_mode = 0;
+    const uint32_t num_hints = build_roi_hints(slot, full_w, full_h, tiles_x, tiles_y, external_rois, effective_roi_mode);
+
+    const bool use_pyr2x = (effective_roi_mode == GPU_APRILTAG_ROI_MODE_AUTO_TILE) &&
+                           (config.quad_decimate <= 1.0f) && (work_w >= 1280u) &&
+                           ((work_w % 4u) == 0u) && ((work_h % 4u) == 0u) && ((work_stride % 4u) == 0u);
+    if (use_pyr2x) {
+      slot.ensure_roi_half_gray(ctx.device(), work_w, work_h);
+    }
+
+    const GpuFrameParams params = build_frame_params(
+        slot, full_w, full_h, full_stride, work_w, work_h, work_stride,
+        tiles_x, tiles_y, effective_roi_mode, num_hints, fid, config.camera);
+
+    const auto wall_start = std::chrono::steady_clock::now();
+
+    // Zero shared counters directly in unified memory (10 ns; eliminates Blit->Compute switch on fast path).
+    std::memset(slot.counters.contents, 0, sizeof(GpuPipelineCounters));
+
+    id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
+    if (!cb) cb = [ctx.queue() commandBuffer];
+    const bool profiling = config.enable_profiling;
+    if (profiling) cb.label = @"gpu_apriltags_frame";
+
+    if (config.capture_debug_buffers) {
+      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+      blit.label = @"pre_stage_debug_clear";
+      const size_t work_px = static_cast<size_t>(work_w) * static_cast<size_t>(work_h);
+      [blit fillBuffer:slot.thresh_img range:NSMakeRange(0, work_px) value:127];
+      [blit fillBuffer:slot.uf_parent range:NSMakeRange(0, work_px * sizeof(uint32_t)) value:0xFF];
+      [blit endEncoding];
+    }
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (profiling) enc.label = @"apriltag_pipeline_0_to_7";
+
+    StageTimings stage_timings{};
+    encode_dense_view(enc, cb, slot, full_gray_buf, params, work_w, work_h, tiles_x, tiles_y,
+                      effective_roi_mode, need_work_copy, use_pyr2x, profiling, &stage_timings);
+
+    [enc endEncoding];
+    const bool spin = allow_spin && use_hybrid_spin();
+    const uint64_t spin_target = spin ? encode_hybrid_spin_signal(slot, cb) : 0u;
+    [cb commit];
+
+    Submission sub{};
+    sub.frame_id = fid;
+    sub.slot_idx = acq.idx;
+    sub.slot = acq.ptr;
     sub.full_w = full_w;
     sub.full_h = full_h;
     sub.full_stride = full_stride;
@@ -1445,6 +1584,8 @@ struct GpuAprilTagDetector::Impl {
     sub.tiles_y = tiles_y;
     sub.work_w = work_w;
     sub.work_h = work_h;
+    sub.allow_spin = allow_spin;
+    sub.spin_target = spin_target;
     sub.profiled = profiling;
     sub.stage_timings = stage_timings;
     sub.upload_ms = upload_ms;
@@ -1526,30 +1667,36 @@ struct GpuAprilTagDetector::Impl {
   }
 
   DetectionResult collect_submission(const Submission& sub) {
-    [sub.cmd_buf waitUntilCompleted];
+    auto& slot = *sub.slot;
+    bool spun_early = false;
+    if (sub.spin_target > 0u) {
+      spun_early = wait_hybrid_spin(slot, sub.spin_target, sub.cmd_buf, sub.retained_input);
+    } else {
+      [sub.cmd_buf waitUntilCompleted];
+    }
     const auto wall_end = std::chrono::steady_clock::now();
 
-    if (sub.cmd_buf.status == MTLCommandBufferStatusError) {
+    if (!spun_early && sub.cmd_buf.status == MTLCommandBufferStatusError) {
       std::string msg = sub.cmd_buf.error ? std::string(sub.cmd_buf.error.localizedDescription.UTF8String)
                                           : "unknown Metal execution error";
       throw std::runtime_error("Metal command buffer failed: " + msg);
     }
 
-    const auto& slot = get_slot(sub.slot_idx);
     const auto* c = static_cast<const GpuPipelineCounters*>(slot.counters.contents);
     const auto* gpu_dets = static_cast<const GpuTagDetection*>(slot.detections.contents);
 
     const double wall_ms_this =
         std::chrono::duration<double, std::milli>(wall_end - sub.submit_wall_time).count();
-    const double last_gpu_ms = (sub.cmd_buf.GPUEndTime > sub.cmd_buf.GPUStartTime)
+    const double last_gpu_ms = (!spun_early && sub.cmd_buf.GPUEndTime > sub.cmd_buf.GPUStartTime)
                                    ? (sub.cmd_buf.GPUEndTime - sub.cmd_buf.GPUStartTime) * 1000.0
                                    : 0.0;
 
     // Automatic full-detection fallback if any tracked tag lost lock in DirectEsmTracking!
     if (sub.is_esm_track && c->final_detection_count < sub.expected_esm_tracks) {
+      retire_slot_if_needed(slot);
       auto fb_sub = submit_frame(sub.retained_input, sub.full_w, sub.full_h, sub.full_stride,
-                                 sub.slot_idx, 0.0, std::span<const RoiRect>{},
-                                 /*force_full=*/true, sub.frame_id);
+                                 AcquiredSlot{sub.slot_idx, sub.slot}, 0.0, std::span<const RoiRect>{},
+                                 /*force_full=*/true, sub.frame_id, sub.allow_spin);
       DetectionResult fb = collect_submission(fb_sub);
       fb.stats.timings.upload_ms = sub.upload_ms;
       fb.stats.timings.total_wall_ms += wall_ms_this + sub.upload_ms;
@@ -1564,7 +1711,7 @@ struct GpuAprilTagDetector::Impl {
     res.stats.edge_points = c->edge_point_count;
     res.stats.clusters = c->cluster_count;
     res.stats.candidate_quads = c->candidate_quad_count;
-    res.stats.raw_detections = c->raw_detection_count;
+    res.stats.raw_detections = std::min(c->raw_detection_count, slot.max_detections);
     res.stats.final_detections = c->final_detection_count;
     res.stats.overflow_flags = c->overflow_flags;
     res.stats.timings.upload_ms = sub.upload_ms;
@@ -1643,12 +1790,184 @@ struct GpuAprilTagDetector::Impl {
     uint32_t height = 0;
     uint32_t stride = 0;
     double upload_ms = 0.0;
+    bool is_external_nocopy = false;
     CameraIntrinsics camera{};
   };
 
+  // Single-CB concurrent multi-camera Direct ESM tracking (all K cameras in 1 command buffer!).
+  // Returns true + populates `out_results` when all K cameras ran via ESM (with automatic per-cam fallback on miss).
+  bool try_execute_batch_esm(const SmallBuf<BatchInputDesc>& inputs,
+                             const SmallBuf<AcquiredSlot>& acqs,
+                             std::vector<DetectionResult>& out_results) {
+    const size_t K = inputs.size();
+    if (K == 0 || config.roi.mode != RoiMode::DirectEsmTracking || config.capture_debug_buffers) {
+      return false;
+    }
+
+    SmallBuf<uint32_t> expected_tracks(K);
+    SmallBuf<uint64_t> fids(K);
+    bool all_ready = true;
+    {
+      std::lock_guard<std::mutex> lock(temporal_mutex);
+      if (batch_esm.size() != K) {
+        return false;
+      }
+      for (size_t k = 0; k < K; ++k) {
+        const auto& st = batch_esm[k];
+        if (st.tracks.empty() ||
+            st.frames_since_refresh == 0u ||
+            (config.roi.temporal_refresh_interval > 0u &&
+             st.frames_since_refresh >= config.roi.temporal_refresh_interval) ||
+            inputs[k].width != st.last_full_w ||
+            inputs[k].height != st.last_full_h) {
+          all_ready = false;
+          break;
+        }
+      }
+      if (!all_ready) {
+        for (size_t k = 0; k < K; ++k) {
+          batch_esm[k].frames_since_refresh = 1u;
+        }
+        return false;
+      }
+      for (size_t k = 0; k < K; ++k) {
+        acqs[k].ptr->ensure_esm_capacity(ctx.device());
+        fids[k] = next_frame_id.fetch_add(1u, std::memory_order_relaxed);
+        expected_tracks[k] =
+            pack_esm_tracks_locked(batch_esm[k], *acqs[k].ptr, fids[k], inputs[k].width, inputs[k].height);
+        if (expected_tracks[k] == 0u) {
+          all_ready = false;
+        }
+      }
+    }
+    if (!all_ready) {
+      return false;
+    }
+
+    require_pipeline_ready();
+    const uint32_t ts = config.roi.tile_size;
+    for (size_t k = 0; k < K; ++k) {
+      auto& slot = *acqs[k].ptr;
+      const uint32_t work_w = std::max(1u, static_cast<uint32_t>(std::floor(inputs[k].width / config.quad_decimate)));
+      const uint32_t work_h = std::max(1u, static_cast<uint32_t>(std::floor(inputs[k].height / config.quad_decimate)));
+      const uint32_t tiles_x = (work_w + ts - 1u) / ts;
+      const uint32_t tiles_y = (work_h + ts - 1u) / ts;
+      const GpuFrameParams params = build_frame_params(
+          slot, inputs[k].width, inputs[k].height, inputs[k].stride, work_w, work_h, inputs[k].stride,
+          tiles_x, tiles_y, GPU_APRILTAG_ROI_MODE_DIRECT_ESM, 0u, fids[k], inputs[k].camera);
+      std::memset(slot.counters.contents, 0, sizeof(GpuPipelineCounters));
+      std::memcpy(slot.frame_params.contents, &params, sizeof(GpuFrameParams));
+    }
+
+    const auto wall_start = std::chrono::steady_clock::now();
+
+    id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
+    if (!cb) cb = [ctx.queue() commandBuffer];
+    id<MTLComputeCommandEncoder> enc =
+        [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (!enc) enc = [cb computeCommandEncoder];
+
+    id<MTLComputePipelineState> cur_pso = nil;
+    for (size_t k = 0; k < K; ++k) {
+      auto& slot = *acqs[k].ptr;
+      id<MTLComputePipelineState> want_pso =
+          (inputs[k].camera.model == DistortionModel::None) ? pso.esm_track_pinhole : pso.esm_track;
+      if (want_pso != cur_pso) {
+        [enc setComputePipelineState:want_pso];
+        cur_pso = want_pso;
+      }
+      id<MTLBuffer> b[] = {slot.frame_params, inputs[k].full_gray_buf, slot.esm_inputs,
+                           family_buffers.family_descs, slot.detections, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(0, 6)];
+      const uint32_t ntr = expected_tracks[k];
+      [enc setBytes:&ntr length:sizeof(ntr) atIndex:6];
+      [enc dispatchThreadgroups:MTLSizeMake(ntr, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    [enc endEncoding];
+
+    bool can_spin = use_hybrid_spin();
+    for (size_t k = 0; k < K && can_spin; ++k) {
+      if (inputs[k].is_external_nocopy) can_spin = false;
+    }
+    const uint64_t spin_target = can_spin ? encode_hybrid_spin_signal(*acqs[K - 1u].ptr, cb) : 0u;
+    [cb commit];
+
+    bool spun_early = false;
+    if (can_spin) {
+      spun_early = wait_hybrid_spin(*acqs[K - 1u].ptr, spin_target, cb, inputs[K - 1u].full_gray_buf);
+      if (spun_early) {
+        for (size_t k = 0; k + 1u < K; ++k) {
+          acqs[k].ptr->last_cmd_buf = cb;
+          acqs[k].ptr->last_retained_input = inputs[k].full_gray_buf;
+        }
+      }
+    } else {
+      [cb waitUntilCompleted];
+    }
+    const auto wall_end = std::chrono::steady_clock::now();
+
+    if (!spun_early && cb.status == MTLCommandBufferStatusError) {
+      std::string msg = cb.error ? std::string(cb.error.localizedDescription.UTF8String)
+                                 : "unknown Metal execution error";
+      throw std::runtime_error("Metal batch ESM command buffer failed: " + msg);
+    }
+
+    const double batch_wall_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
+    const double batch_gpu_ms =
+        (!spun_early && cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 : 0.0;
+    const double inv_k = 1.0 / static_cast<double>(K);
+
+    out_results.clear();
+    out_results.resize(K);
+    for (size_t k = 0; k < K; ++k) {
+      auto& slot = *acqs[k].ptr;
+      const auto* c = static_cast<const GpuPipelineCounters*>(slot.counters.contents);
+      if (c->final_detection_count < expected_tracks[k]) {
+        // Per-camera fallback to full detection only for cameras that lost track!
+        retire_slot_if_needed(slot);
+        const CameraIntrinsics saved_cam = inputs[k].camera;
+        SmallBuf<BatchInputDesc> fb_in(1);
+        fb_in[0] = inputs[k];
+        fb_in[0].camera = saved_cam;
+        SmallBuf<AcquiredSlot> fb_acq(1);
+        fb_acq[0] = acqs[k];
+        auto fb_res = (config.pipeline_mode == PipelineMode::SparseMegakernel)
+                          ? execute_batch_sparse(fb_in, fb_acq, /*update_batch_esm=*/false)
+                          : execute_batch_dense(fb_in, fb_acq, /*allow_single_temporal=*/false);
+        out_results[k] = std::move(fb_res[0]);
+        out_results[k].stats.timings.total_wall_ms += batch_wall_ms * inv_k;
+        out_results[k].stats.timings.total_gpu_ms += batch_gpu_ms * inv_k;
+        std::lock_guard<std::mutex> lock(temporal_mutex);
+        if (batch_esm.size() == K) {
+          update_esm_state_locked(batch_esm[k], out_results[k], fids[k], inputs[k].width, inputs[k].height,
+                                  /*was_esm=*/false);
+        }
+        continue;
+      }
+
+      const auto* gpu_dets = static_cast<const GpuTagDetection*>(slot.detections.contents);
+      auto& res = out_results[k];
+      res.stats.raw_detections = std::min(c->raw_detection_count, slot.max_detections);
+      res.stats.final_detections = c->final_detection_count;
+      res.stats.overflow_flags = c->overflow_flags;
+      res.stats.timings.upload_ms = inputs[k].upload_ms;
+      res.stats.timings.total_wall_ms = batch_wall_ms * inv_k + inputs[k].upload_ms;
+      res.stats.timings.total_gpu_ms = batch_gpu_ms * inv_k;
+      read_detections_from_slot(std::min(expected_tracks[k], slot.max_detections), gpu_dets, res);
+
+      std::lock_guard<std::mutex> lock(temporal_mutex);
+      if (batch_esm.size() == K) {
+        update_esm_state_locked(batch_esm[k], res, fids[k], inputs[k].width, inputs[k].height, /*was_esm=*/true);
+      }
+    }
+    return true;
+  }
+
   // Single-command-buffer, stage-interleaved concurrent multi-camera execution for SparseMegakernel.
-  std::vector<DetectionResult> execute_batch_sparse(const std::vector<BatchInputDesc>& inputs,
-                                                    const std::vector<uint32_t>& slot_idxs) {
+  std::vector<DetectionResult> execute_batch_sparse(const SmallBuf<BatchInputDesc>& inputs,
+                                                    const SmallBuf<AcquiredSlot>& acqs,
+                                                    bool update_batch_esm = true) {
     require_pipeline_ready();
     const size_t K = inputs.size();
     if (K == 0) return {};
@@ -1659,13 +1978,14 @@ struct GpuAprilTagDetector::Impl {
       GpuSparseParams sp{};
       GpuFrameParams params{};
       uint32_t num_pols = 1u;
+      uint64_t fid = 0;
       double upload_ms = 0.0;
     };
 
-    std::vector<PreparedSparse> prep(K);
+    SmallBuf<PreparedSparse> prep(K);
     for (size_t k = 0; k < K; ++k) {
       auto& p = prep[k];
-      p.slot = &get_slot(slot_idxs[k]);
+      p.slot = acqs[k].ptr;
       p.full_gray_buf = inputs[k].full_gray_buf;
       p.upload_ms = inputs[k].upload_ms;
 
@@ -1673,37 +1993,37 @@ struct GpuAprilTagDetector::Impl {
       uint32_t total_tmm = 0u;
       p.sp = build_sparse_params(inputs[k].width, inputs[k].height, *p.slot, p.num_pols, pyr_bytes, total_tmm);
       p.slot->ensure_sparse_capacity(ctx.device(), p.sp, p.num_pols, pyr_bytes, total_tmm);
-      const uint64_t fid = next_frame_id.fetch_add(1u, std::memory_order_relaxed);
+      p.fid = next_frame_id.fetch_add(1u, std::memory_order_relaxed);
       p.params = build_sparse_frame_params(
-          *p.slot, p.sp, inputs[k].width, inputs[k].height, inputs[k].stride, fid, inputs[k].camera);
+          *p.slot, p.sp, inputs[k].width, inputs[k].height, inputs[k].stride, p.fid, inputs[k].camera);
       std::memset(p.slot->counters.contents, 0, sizeof(GpuPipelineCounters));
+      std::memcpy(p.slot->frame_params.contents, &p.params, sizeof(GpuFrameParams));
+      std::memcpy(static_cast<uint8_t*>(p.slot->frame_params.contents) + detail::GpuFrameSlot::kSparseParamsOffset,
+                  &p.sp, sizeof(GpuSparseParams));
     }
 
     const auto wall_start = std::chrono::steady_clock::now();
 
     id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
     if (!cb) cb = [ctx.queue() commandBuffer];
-    cb.label = @"gpu_apriltags_sparse_batch";
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     if (!enc) enc = [cb computeCommandEncoder];
-    enc.label = @"apriltag_sparse_batch_concurrent";
 
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     constexpr NSUInteger kOffCrops = offsetof(GpuIndirectArgTable, crops_tg);
     constexpr NSUInteger kOffPhotometric = offsetof(GpuIndirectArgTable, photometric_tg);
+    constexpr NSUInteger kParamSpOffsets[2] = {0, detail::GpuFrameSlot::kSparseParamsOffset};
 
     // S1: Sparse pyramid + tile gate across all K views concurrently
     [enc setComputePipelineState:pso.sparse_pyr];
     for (size_t k = 0; k < K; ++k) {
       auto& p = prep[k];
       auto& slot = *p.slot;
-      [enc setBytes:&p.params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBytes:&p.sp length:sizeof(GpuSparseParams) atIndex:1];
-      [enc setBuffer:p.full_gray_buf offset:0 atIndex:2];
-      [enc setBuffer:slot.sparse_pyr offset:0 atIndex:3];
-      [enc setBuffer:slot.sparse_tile_mm offset:0 atIndex:4];
-      [enc setBuffer:slot.sparse_region_noise offset:0 atIndex:5];
+      id<MTLBuffer> bp[] = {slot.frame_params, slot.frame_params};
+      [enc setBuffers:bp offsets:kParamSpOffsets withRange:NSMakeRange(0, 2)];
+      id<MTLBuffer> b[] = {p.full_gray_buf, slot.sparse_pyr, slot.sparse_tile_mm, slot.sparse_region_noise};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 4)];
       [enc dispatchThreadgroups:MTLSizeMake(p.sp.lvl_blk_w[0], p.sp.lvl_blk_h[0], 1)
           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     }
@@ -1714,18 +2034,12 @@ struct GpuAprilTagDetector::Impl {
     for (size_t k = 0; k < K; ++k) {
       auto& p = prep[k];
       auto& slot = *p.slot;
-      [enc setBytes:&p.params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBytes:&p.sp length:sizeof(GpuSparseParams) atIndex:1];
-      [enc setBuffer:p.full_gray_buf offset:0 atIndex:2];
-      [enc setBuffer:slot.sparse_pyr offset:0 atIndex:3];
-      [enc setBuffer:slot.sparse_tile_mm offset:0 atIndex:4];
-      [enc setBuffer:slot.sparse_region_noise offset:0 atIndex:5];
-      [enc setBuffer:slot.sparse_block_active offset:0 atIndex:6];
-      [enc setBuffer:slot.sparse_border_blocks offset:0 atIndex:7];
-      [enc setBuffer:slot.sparse_border_ids offset:0 atIndex:8];
-      [enc setBuffer:slot.sparse_blobs offset:0 atIndex:9];
-      [enc setBuffer:slot.sparse_raw_crops offset:0 atIndex:10];
-      [enc setBuffer:slot.counters offset:0 atIndex:11];
+      id<MTLBuffer> bp[] = {slot.frame_params, slot.frame_params};
+      [enc setBuffers:bp offsets:kParamSpOffsets withRange:NSMakeRange(0, 2)];
+      id<MTLBuffer> b[] = {p.full_gray_buf, slot.sparse_pyr, slot.sparse_tile_mm, slot.sparse_region_noise,
+                           slot.sparse_block_active, slot.sparse_border_blocks, slot.sparse_border_ids,
+                           slot.sparse_blobs, slot.sparse_raw_crops, slot.counters};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 10)];
       [enc dispatchThreadgroups:MTLSizeMake(p.sp.total_blocks_per_pol, 1, p.num_pols)
           threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     }
@@ -1736,32 +2050,29 @@ struct GpuAprilTagDetector::Impl {
     for (size_t k = 0; k < K; ++k) {
       auto& p = prep[k];
       auto& slot = *p.slot;
-      [enc setBytes:&p.params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBytes:&p.sp length:sizeof(GpuSparseParams) atIndex:1];
-      [enc setBuffer:slot.sparse_block_active offset:0 atIndex:2];
-      [enc setBuffer:slot.sparse_border_blocks offset:0 atIndex:3];
-      [enc setBuffer:slot.sparse_border_ids offset:0 atIndex:4];
-      [enc setBuffer:slot.sparse_blobs offset:0 atIndex:5];
-      [enc setBuffer:slot.sparse_raw_crops offset:0 atIndex:6];
-      [enc setBuffer:slot.sparse_crops offset:0 atIndex:7];
-      [enc setBuffer:slot.counters offset:0 atIndex:8];
-      [enc setBuffer:slot.indirect_args offset:0 atIndex:9];
+      id<MTLBuffer> bp[] = {slot.frame_params, slot.frame_params};
+      [enc setBuffers:bp offsets:kParamSpOffsets withRange:NSMakeRange(0, 2)];
+      id<MTLBuffer> b[] = {slot.sparse_block_active, slot.sparse_border_blocks, slot.sparse_border_ids,
+                           slot.sparse_blobs, slot.sparse_raw_crops, slot.sparse_crops,
+                           slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(2, 8)];
       [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     }
     barrier();
 
     // S3: SRAM crop quad-fit + Stage 5 refine + Stage 6 decode across all K views concurrently
     [enc setComputePipelineState:pso.sram_crop];
-    [enc setBuffer:family_buffers.family_descs offset:0 atIndex:3];
-    [enc setBuffer:family_buffers.family_codes offset:0 atIndex:4];
+    {
+      id<MTLBuffer> bf[] = {family_buffers.family_descs, family_buffers.family_codes};
+      [enc setBuffers:bf offsets:kZeroOffsets withRange:NSMakeRange(3, 2)];
+    }
     for (size_t k = 0; k < K; ++k) {
       auto& p = prep[k];
       auto& slot = *p.slot;
-      [enc setBytes:&p.params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:p.full_gray_buf offset:0 atIndex:1];
-      [enc setBuffer:slot.sparse_crops offset:0 atIndex:2];
-      [enc setBuffer:slot.detections offset:0 atIndex:5];
-      [enc setBuffer:slot.counters offset:0 atIndex:6];
+      id<MTLBuffer> b0[] = {slot.frame_params, p.full_gray_buf, slot.sparse_crops};
+      [enc setBuffers:b0 offsets:kZeroOffsets withRange:NSMakeRange(0, 3)];
+      id<MTLBuffer> b5[] = {slot.detections, slot.counters};
+      [enc setBuffers:b5 offsets:kZeroOffsets withRange:NSMakeRange(5, 2)];
       [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                              indirectBufferOffset:kOffCrops
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1771,12 +2082,9 @@ struct GpuAprilTagDetector::Impl {
     // S4: GPU NMS deduplication across all K views concurrently
     [enc setComputePipelineState:pso.nms];
     for (size_t k = 0; k < K; ++k) {
-      auto& p = prep[k];
-      auto& slot = *p.slot;
-      [enc setBytes:&p.params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.detections offset:0 atIndex:1];
-      [enc setBuffer:slot.counters offset:0 atIndex:2];
-      [enc setBuffer:slot.indirect_args offset:0 atIndex:3];
+      auto& slot = *prep[k].slot;
+      id<MTLBuffer> b[] = {slot.frame_params, slot.detections, slot.counters, slot.indirect_args};
+      [enc setBuffers:b offsets:kZeroOffsets withRange:NSMakeRange(0, 4)];
       [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
 
@@ -1784,15 +2092,17 @@ struct GpuAprilTagDetector::Impl {
     if (config.refine_photometric_interior) {
       barrier();
       [enc setComputePipelineState:pso.photometric];
-      [enc setBuffer:family_buffers.family_descs offset:0 atIndex:2];
-      [enc setBuffer:family_buffers.family_codes offset:0 atIndex:3];
+      {
+        id<MTLBuffer> bf[] = {family_buffers.family_descs, family_buffers.family_codes};
+        [enc setBuffers:bf offsets:kZeroOffsets withRange:NSMakeRange(2, 2)];
+      }
       for (size_t k = 0; k < K; ++k) {
         auto& p = prep[k];
         auto& slot = *p.slot;
-        [enc setBytes:&p.params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:p.full_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:slot.detections offset:0 atIndex:4];
-        [enc setBuffer:slot.counters offset:0 atIndex:5];
+        id<MTLBuffer> b0[] = {slot.frame_params, p.full_gray_buf};
+        [enc setBuffers:b0 offsets:kZeroOffsets withRange:NSMakeRange(0, 2)];
+        id<MTLBuffer> b4[] = {slot.detections, slot.counters};
+        [enc setBuffers:b4 offsets:kZeroOffsets withRange:NSMakeRange(4, 2)];
         [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
                                indirectBufferOffset:kOffPhotometric
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1800,11 +2110,29 @@ struct GpuAprilTagDetector::Impl {
     }
 
     [enc endEncoding];
+
+    bool spin = use_hybrid_spin();
+    for (size_t k = 0; k < K && spin; ++k) {
+      if (inputs[k].is_external_nocopy) spin = false;
+    }
+    const uint64_t spin_target = spin ? encode_hybrid_spin_signal(*prep[K - 1u].slot, cb) : 0u;
     [cb commit];
-    [cb waitUntilCompleted];
+
+    bool spun_early = false;
+    if (spin) {
+      spun_early = wait_hybrid_spin(*prep[K - 1u].slot, spin_target, cb, prep[K - 1u].full_gray_buf);
+      if (spun_early) {
+        for (size_t k = 0; k + 1u < K; ++k) {
+          prep[k].slot->last_cmd_buf = cb;
+          prep[k].slot->last_retained_input = prep[k].full_gray_buf;
+        }
+      }
+    } else {
+      [cb waitUntilCompleted];
+    }
     const auto wall_end = std::chrono::steady_clock::now();
 
-    if (cb.status == MTLCommandBufferStatusError) {
+    if (!spun_early && cb.status == MTLCommandBufferStatusError) {
       std::string msg = cb.error ? std::string(cb.error.localizedDescription.UTF8String)
                                  : "unknown Metal execution error";
       throw std::runtime_error("Metal batch command buffer failed: " + msg);
@@ -1812,7 +2140,7 @@ struct GpuAprilTagDetector::Impl {
 
     const double batch_wall_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
     const double batch_gpu_ms =
-        (cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 : 0.0;
+        (!spun_early && cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 : 0.0;
     const double inv_k = 1.0 / static_cast<double>(K);
 
     std::vector<DetectionResult> results(K);
@@ -1828,7 +2156,7 @@ struct GpuAprilTagDetector::Impl {
       res.stats.edge_points = c->edge_point_count;
       res.stats.clusters = c->cluster_count;
       res.stats.candidate_quads = c->candidate_quad_count;
-      res.stats.raw_detections = c->raw_detection_count;
+      res.stats.raw_detections = std::min(c->raw_detection_count, slot.max_detections);
       res.stats.final_detections = c->final_detection_count;
       res.stats.overflow_flags = c->overflow_flags;
       res.stats.timings.upload_ms = prep[k].upload_ms;
@@ -1837,17 +2165,24 @@ struct GpuAprilTagDetector::Impl {
 
       read_detections_from_slot(std::min(c->final_detection_count, slot.max_detections), gpu_dets, res);
     }
+
+    if (config.roi.mode == RoiMode::DirectEsmTracking && update_batch_esm) {
+      std::lock_guard<std::mutex> lock(temporal_mutex);
+      batch_esm.resize(K);
+      for (size_t k = 0; k < K; ++k) {
+        update_esm_state_locked(batch_esm[k], results[k], prep[k].fid,
+                                inputs[k].width, inputs[k].height, /*was_esm=*/false);
+      }
+    }
     return results;
   }
 
-  // Single-command-buffer, stage-interleaved concurrent multi-camera execution.
-  // All K views use disjoint GpuFrameSlot buffers and execute in ONE MTLCommandBuffer
-  // with ONE commit and ONE waitUntilCompleted, minimizing Metal sync floor & GPU barriers.
-  std::vector<DetectionResult> execute_batch(const std::vector<BatchInputDesc>& inputs,
-                                             const std::vector<uint32_t>& slot_idxs) {
-    if (config.pipeline_mode == PipelineMode::SparseMegakernel && !config.capture_debug_buffers) {
-      return execute_batch_sparse(inputs, slot_idxs);
-    }
+  // Multi-camera execution for DenseAprilTag3 using K cached MTLCommandQueues with
+  // unretained command buffers and per-camera serial encoders (eliminates 34 global
+  // concurrent-encoder L2 barriers & 140x setBytes: copies while overlapping cameras across GPU cores).
+  std::vector<DetectionResult> execute_batch_dense(const SmallBuf<BatchInputDesc>& inputs,
+                                                   const SmallBuf<AcquiredSlot>& acqs,
+                                                   bool allow_single_temporal = true) {
     require_pipeline_ready();
     const size_t K = inputs.size();
     if (K == 0) return {};
@@ -1855,580 +2190,127 @@ struct GpuAprilTagDetector::Impl {
     struct Prepared {
       detail::GpuFrameSlot* slot = nullptr;
       id<MTLBuffer> full_gray_buf = nil;
-      id<MTLBuffer> work_gray_buf = nil;
       uint32_t work_w = 0;
       uint32_t work_h = 0;
       uint32_t tiles_x = 0;
       uint32_t tiles_y = 0;
-      uint32_t total_tiles = 0;
       bool need_work_copy = false;
       bool use_pyr2x = false;
       uint32_t effective_roi_mode = 0;
+      uint64_t fid = 0;
       GpuFrameParams params{};
       double upload_ms = 0.0;
     };
 
-    std::vector<Prepared> prep(K);
+    SmallBuf<Prepared> prep(K);
     const uint32_t ts = config.roi.tile_size;
     const bool need_work_copy = (config.quad_decimate > 1.0f) || (config.quad_sigma != 0.0f);
 
-    bool any_need_work_copy = false;
-    bool any_auto_tile = false;
-    bool any_pyr2x = false;
-    bool any_non_pyr2x_auto = false;
-    bool any_raster_mask = false;
-
     for (size_t k = 0; k < K; ++k) {
       auto& p = prep[k];
-      p.slot = &get_slot(slot_idxs[k]);
+      p.slot = acqs[k].ptr;
       p.full_gray_buf = inputs[k].full_gray_buf;
       p.upload_ms = inputs[k].upload_ms;
       p.work_w = std::max(1u, static_cast<uint32_t>(std::floor(inputs[k].width / config.quad_decimate)));
       p.work_h = std::max(1u, static_cast<uint32_t>(std::floor(inputs[k].height / config.quad_decimate)));
       p.tiles_x = (p.work_w + ts - 1u) / ts;
       p.tiles_y = (p.work_h + ts - 1u) / ts;
-      p.total_tiles = p.tiles_x * p.tiles_y;
-      p.slot->ensure_capacity(ctx.device(), inputs[k].width, inputs[k].height, p.work_w, p.work_h, ts);
+      p.need_work_copy = need_work_copy;
+      p.slot->ensure_capacity(ctx.device(), inputs[k].width, inputs[k].height, p.work_w, p.work_h, ts,
+                              need_work_copy, false);
 
       uint32_t num_hints = 0;
-      if (K == 1u) {
+      if (K == 1u && allow_single_temporal) {
         num_hints = build_roi_hints(*p.slot, inputs[k].width, inputs[k].height, p.tiles_x, p.tiles_y,
                                     std::span<const RoiRect>{}, p.effective_roi_mode);
       } else {
-        // Multi-camera batch: avoid cross-camera temporal/ESM/external hint contamination.
-        // Only Disabled preserves full-frame evaluation; all other modes use AutoTileFilter.
         p.effective_roi_mode = (config.roi.mode == RoiMode::Disabled)
                                    ? GPU_APRILTAG_ROI_MODE_DISABLED
                                    : GPU_APRILTAG_ROI_MODE_AUTO_TILE;
       }
 
-      p.need_work_copy = need_work_copy;
       const uint32_t work_stride = need_work_copy ? p.work_w : inputs[k].stride;
-      p.work_gray_buf = need_work_copy ? p.slot->work_gray : p.full_gray_buf;
       p.use_pyr2x = (p.effective_roi_mode == GPU_APRILTAG_ROI_MODE_AUTO_TILE) &&
                     (config.quad_decimate <= 1.0f) && (p.work_w >= 1280u) &&
                     ((p.work_w % 4u) == 0u) && ((p.work_h % 4u) == 0u) && ((work_stride % 4u) == 0u);
+      if (p.use_pyr2x) {
+        p.slot->ensure_roi_half_gray(ctx.device(), p.work_w, p.work_h);
+      }
 
-      const uint64_t fid = next_frame_id.fetch_add(1u, std::memory_order_relaxed);
+      p.fid = next_frame_id.fetch_add(1u, std::memory_order_relaxed);
       p.params = build_frame_params(
           *p.slot, inputs[k].width, inputs[k].height, inputs[k].stride,
           p.work_w, p.work_h, work_stride, p.tiles_x, p.tiles_y,
-          p.effective_roi_mode, num_hints, fid, inputs[k].camera);
-
-      any_need_work_copy |= p.need_work_copy;
-      if (p.effective_roi_mode == GPU_APRILTAG_ROI_MODE_AUTO_TILE) {
-        any_auto_tile = true;
-        if (p.use_pyr2x) any_pyr2x = true;
-        else any_non_pyr2x_auto = true;
-      } else {
-        any_raster_mask = true;
-      }
+          p.effective_roi_mode, num_hints, p.fid, inputs[k].camera);
+      std::memset(p.slot->counters.contents, 0, sizeof(GpuPipelineCounters));
     }
 
     const auto wall_start = std::chrono::steady_clock::now();
 
-    id<MTLCommandBuffer> cb = [ctx.queue() commandBuffer];
-    cb.label = @"gpu_apriltags_batch";
-
-    // Zero shared GpuPipelineCounters directly in unified memory (10 ns, eliminates
-    // Blit->Compute encoder switch on the fast path; all indirect_args slots are
-    // unconditionally overwritten by their write_*_indirect_args kernels).
-    for (size_t k = 0; k < K; ++k) {
-      std::memset(prep[k].slot->counters.contents, 0, sizeof(GpuPipelineCounters));
+    SmallBuf<id<MTLCommandBuffer>> cbs(K);
+    SmallBuf<uint64_t> spin_targets(K);
+    bool spin = use_hybrid_spin();
+    for (size_t k = 0; k < K && spin; ++k) {
+      if (inputs[k].is_external_nocopy) spin = false;
     }
-    if (config.capture_debug_buffers) {
-      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-      blit.label = @"batch_debug_clear";
-      for (size_t k = 0; k < K; ++k) {
-        auto& slot = *prep[k].slot;
-        const size_t work_px = static_cast<size_t>(prep[k].work_w) * static_cast<size_t>(prep[k].work_h);
-        [blit fillBuffer:slot.thresh_img range:NSMakeRange(0, work_px) value:127];
-        [blit fillBuffer:slot.uf_parent range:NSMakeRange(0, work_px * sizeof(uint32_t)) value:0xFF];
+    for (size_t k = 0; k < K; ++k) {
+      auto& p = prep[k];
+      id<MTLCommandQueue> kq = batch_queue_for(k);
+      id<MTLCommandBuffer> kcb = [kq commandBufferWithUnretainedReferences];
+      if (!kcb) kcb = [kq commandBuffer];
+      if (config.capture_debug_buffers) {
+        id<MTLBlitCommandEncoder> blit = [kcb blitCommandEncoder];
+        const size_t work_px = static_cast<size_t>(p.work_w) * static_cast<size_t>(p.work_h);
+        [blit fillBuffer:p.slot->thresh_img range:NSMakeRange(0, work_px) value:127];
+        [blit fillBuffer:p.slot->uf_parent range:NSMakeRange(0, work_px * sizeof(uint32_t)) value:0xFF];
+        [blit endEncoding];
       }
-      [blit endEncoding];
+      id<MTLComputeCommandEncoder> enc = [kcb computeCommandEncoder];
+      encode_dense_view(enc, kcb, *p.slot, p.full_gray_buf, p.params,
+                        p.work_w, p.work_h, p.tiles_x, p.tiles_y,
+                        p.effective_roi_mode, p.need_work_copy, p.use_pyr2x,
+                        /*profiling=*/false, nullptr);
+      [enc endEncoding];
+      spin_targets[k] = spin ? encode_hybrid_spin_signal(*p.slot, kcb) : 0u;
+      [kcb commit];
+      cbs[k] = kcb;
     }
 
-    // Single Concurrent Compute Encoder: stage-interleaved across all K cameras.
-    // Disjoint-slot dispatches for each stage overlap across all GPU cores, with
-    // Kx fewer barriers & PSO switches and ONE commit + ONE waitUntilCompleted.
-    id<MTLComputeCommandEncoder> enc =
-        [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-    enc.label = @"apriltag_batch_pipeline";
-
-    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
-
-    constexpr NSUInteger kOffActiveTiles = offsetof(GpuIndirectArgTable, active_tiles_tg);
-    constexpr NSUInteger kOffEdgeSort = offsetof(GpuIndirectArgTable, edge_sort_tg);
-    constexpr NSUInteger kOffEdgeScanB = offsetof(GpuIndirectArgTable, edge_scan_b_tg);
-    constexpr NSUInteger kOffEdgeScanT = offsetof(GpuIndirectArgTable, edge_scan_t_tg);
-    constexpr NSUInteger kOffEdgeSortHi = offsetof(GpuIndirectArgTable, edge_sort_hi_tg);
-    constexpr NSUInteger kOffEdgeScanHiB = offsetof(GpuIndirectArgTable, edge_scan_hi_b_tg);
-    constexpr NSUInteger kOffEdgeScanHiT = offsetof(GpuIndirectArgTable, edge_scan_hi_t_tg);
-    constexpr NSUInteger kOffClusters = offsetof(GpuIndirectArgTable, clusters_tg);
-    constexpr NSUInteger kOffQuads = offsetof(GpuIndirectArgTable, quads_tg);
-    constexpr NSUInteger kOffNms = offsetof(GpuIndirectArgTable, nms_tg);
-    constexpr NSUInteger kOffPhotometric = offsetof(GpuIndirectArgTable, photometric_tg);
-
-    // Stage 0a: Optional decimate / blur
-    if (any_need_work_copy) {
-      [enc setComputePipelineState:pso.decimate];
+    bool spun_early = false;
+    if (spin) {
+      spun_early = true;
       for (size_t k = 0; k < K; ++k) {
-        if (!prep[k].need_work_copy) continue;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].full_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:prep[k].slot->work_gray offset:0 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(prep[k].work_w, prep[k].work_h, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        if (!wait_hybrid_spin(*prep[k].slot, spin_targets[k], cbs[k], prep[k].full_gray_buf)) {
+          spun_early = false;
+          for (size_t j = 0; j < K; ++j) {
+            if (j != k) [cbs[j] waitUntilCompleted];
+          }
+          for (size_t j = 0; j < K; ++j) {
+            prep[j].slot->last_cmd_buf = nil;
+            prep[j].slot->last_retained_input = nil;
+          }
+          break;
+        }
       }
-      barrier();
+    } else {
+      for (size_t k = 0; k < K; ++k) [cbs[k] waitUntilCompleted];
     }
-
-    // Stage 0b: Feasible-region ROI scorer
-    if (any_pyr2x) {
-      [enc setComputePipelineState:pso.roi_pyr2x];
-      for (size_t k = 0; k < K; ++k) {
-        if (!prep[k].use_pyr2x) continue;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].work_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:prep[k].slot->roi_half_gray offset:0 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(prep[k].work_w / 4u, prep[k].work_h / 4u, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      }
-      barrier();
-
-      [enc setComputePipelineState:pso.roi_score_pyr2x];
-      for (size_t k = 0; k < K; ++k) {
-        if (!prep[k].use_pyr2x) continue;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].slot->roi_half_gray offset:0 atIndex:1];
-        [enc setBuffer:prep[k].slot->tile_mask_raw offset:0 atIndex:2];
-        [enc setBuffer:prep[k].slot->roi_tensor_a offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(prep[k].tiles_x, prep[k].tiles_y, 1)
-            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-      }
-    }
-    if (any_non_pyr2x_auto) {
-      [enc setComputePipelineState:pso.roi_score];
-      for (size_t k = 0; k < K; ++k) {
-        if (prep[k].effective_roi_mode != GPU_APRILTAG_ROI_MODE_AUTO_TILE || prep[k].use_pyr2x) continue;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].work_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:prep[k].slot->tile_mask_raw offset:0 atIndex:2];
-        [enc setBuffer:prep[k].slot->roi_tensor_a offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(prep[k].tiles_x, prep[k].tiles_y, 1)
-            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-      }
-    }
-    if (any_raster_mask) {
-      [enc setComputePipelineState:pso.roi_raster];
-      for (size_t k = 0; k < K; ++k) {
-        if (prep[k].effective_roi_mode == GPU_APRILTAG_ROI_MODE_AUTO_TILE) continue;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].slot->roi_hints offset:0 atIndex:1];
-        [enc setBuffer:prep[k].slot->tile_mask_raw offset:0 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(prep[k].tiles_x, prep[k].tiles_y, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      }
-    }
-    barrier();
-
-    if (any_auto_tile) {
-      [enc setComputePipelineState:pso.roi_pool_h];
-      for (size_t k = 0; k < K; ++k) {
-        if (prep[k].effective_roi_mode != GPU_APRILTAG_ROI_MODE_AUTO_TILE) continue;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].slot->roi_tensor_a offset:0 atIndex:1];
-        [enc setBuffer:prep[k].slot->roi_tensor_b offset:0 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(prep[k].tiles_x, prep[k].tiles_y, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      }
-      barrier();
-
-      [enc setComputePipelineState:pso.roi_pool_v];
-      for (size_t k = 0; k < K; ++k) {
-        if (prep[k].effective_roi_mode != GPU_APRILTAG_ROI_MODE_AUTO_TILE) continue;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].slot->roi_tensor_b offset:0 atIndex:1];
-        [enc setBuffer:prep[k].slot->tile_mask_raw offset:0 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(prep[k].tiles_x, prep[k].tiles_y, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      }
-      barrier();
-    }
-
-    // Stage 0c: Halo dilation & SIMD compaction
-    [enc setComputePipelineState:pso.roi_dilate];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.tile_mask_raw offset:0 atIndex:1];
-      [enc setBuffer:slot.tile_mask offset:0 atIndex:2];
-      [enc setBuffer:slot.active_tile_list offset:0 atIndex:3];
-      [enc setBuffer:slot.counters offset:0 atIndex:4];
-      [enc dispatchThreadgroups:MTLSizeMake((prep[k].total_tiles + 255u) / 256u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-    barrier();
-
-    // Stage 0d: Write active_tiles_tg indirect args
-    [enc setComputePipelineState:pso.roi_args];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    }
-    barrier();
-
-    // Stage 1 + 2a (Fused): Adaptive threshold + tile-local SRAM Union-Find
-    [enc setComputePipelineState:pso.thresh_ccl];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:prep[k].work_gray_buf offset:0 atIndex:1];
-      [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
-      [enc setBuffer:slot.thresh_img offset:0 atIndex:3];
-      [enc setBuffer:slot.uf_parent offset:0 atIndex:4];
-      [enc setBuffer:slot.uf_size offset:0 atIndex:5];
-      [enc setBuffer:slot.root_to_blob offset:0 atIndex:6];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffActiveTiles
-                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    }
-    barrier();
-
-    // Stage 2b: Tile-seam stitch
-    [enc setComputePipelineState:pso.ccl_seam];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.thresh_img offset:0 atIndex:1];
-      [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
-      [enc setBuffer:slot.uf_parent offset:0 atIndex:3];
-      [enc setBuffer:slot.tile_mask offset:0 atIndex:4];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffActiveTiles
-                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    }
-    barrier();
-
-    // Stage 2c: Path compression & root counting
-    [enc setComputePipelineState:pso.ccl_flatten];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.active_tile_list offset:0 atIndex:1];
-      [enc setBuffer:slot.uf_parent offset:0 atIndex:2];
-      [enc setBuffer:slot.uf_size offset:0 atIndex:3];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffActiveTiles
-                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    }
-    barrier();
-
-    // Stage 2d: Blob filtering & compaction
-    [enc setComputePipelineState:pso.ccl_compact];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.active_tile_list offset:0 atIndex:1];
-      [enc setBuffer:slot.uf_parent offset:0 atIndex:2];
-      [enc setBuffer:slot.uf_size offset:0 atIndex:3];
-      [enc setBuffer:slot.root_to_blob offset:0 atIndex:4];
-      [enc setBuffer:slot.counters offset:0 atIndex:5];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffActiveTiles
-                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    }
-    barrier();
-
-    // Stage 3a: Boundary edge extraction
-    [enc setComputePipelineState:pso.extract_edges];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.thresh_img offset:0 atIndex:1];
-      [enc setBuffer:slot.active_tile_list offset:0 atIndex:2];
-      [enc setBuffer:slot.uf_parent offset:0 atIndex:3];
-      [enc setBuffer:slot.root_to_blob offset:0 atIndex:4];
-      [enc setBuffer:slot.edge_points offset:0 atIndex:5];
-      [enc setBuffer:slot.sort_keys_a offset:0 atIndex:6];
-      [enc setBuffer:slot.sort_vals_a offset:0 atIndex:7];
-      [enc setBuffer:slot.counters offset:0 atIndex:8];
-      [enc setBuffer:slot.tile_mask offset:0 atIndex:9];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffActiveTiles
-                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    }
-    barrier();
-
-    // Stage 3b-0: Write adaptive edge_sort indirect args
-    [enc setComputePipelineState:pso.edge_args];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    }
-    barrier();
-
-    // Stage 3b: Adaptive 8-bit GPU Radix Sort (4 passes)
-    constexpr uint32_t kPassShifts[4] = {0u, 16u, 8u, 24u};
-    for (uint32_t pass = 0u; pass < 4u; ++pass) {
-      const uint32_t shift = kPassShifts[pass];
-      const bool even = (pass % 2u) == 0u;
-      const bool is_hi_pass = (pass >= 2u);
-      const NSUInteger off_blocks = is_hi_pass ? kOffEdgeSortHi : kOffEdgeSort;
-      const NSUInteger off_scan_b = is_hi_pass ? kOffEdgeScanHiB : kOffEdgeScanB;
-      const NSUInteger off_scan_t = is_hi_pass ? kOffEdgeScanHiT : kOffEdgeScanT;
-
-      [enc setComputePipelineState:pso.radix_hist];
-      [enc setBytes:&shift length:sizeof(shift) atIndex:1];
-      for (size_t k = 0; k < K; ++k) {
-        auto& slot = *prep[k].slot;
-        id<MTLBuffer> keys_in = even ? slot.sort_keys_a : slot.sort_keys_b;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:slot.counters offset:0 atIndex:2];
-        [enc setBuffer:keys_in offset:0 atIndex:3];
-        [enc setBuffer:slot.radix_hist offset:0 atIndex:4];
-        [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                               indirectBufferOffset:off_blocks
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      }
-      barrier();
-
-      [enc setComputePipelineState:pso.radix_scan_b];
-      for (size_t k = 0; k < K; ++k) {
-        auto& slot = *prep[k].slot;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:slot.counters offset:0 atIndex:1];
-        [enc setBuffer:slot.radix_hist offset:0 atIndex:2];
-        [enc setBuffer:slot.radix_bucket_totals offset:0 atIndex:3];
-        [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                               indirectBufferOffset:off_scan_b
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      }
-      barrier();
-
-      [enc setComputePipelineState:pso.radix_scan_t];
-      for (size_t k = 0; k < K; ++k) {
-        auto& slot = *prep[k].slot;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:slot.counters offset:0 atIndex:1];
-        [enc setBuffer:slot.radix_bucket_totals offset:0 atIndex:2];
-        [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                               indirectBufferOffset:off_scan_t
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      }
-      barrier();
-
-      [enc setComputePipelineState:pso.radix_scat];
-      [enc setBytes:&shift length:sizeof(shift) atIndex:1];
-      for (size_t k = 0; k < K; ++k) {
-        auto& slot = *prep[k].slot;
-        id<MTLBuffer> keys_in = even ? slot.sort_keys_a : slot.sort_keys_b;
-        id<MTLBuffer> vals_in = even ? slot.sort_vals_a : slot.sort_vals_b;
-        id<MTLBuffer> keys_out = even ? slot.sort_keys_b : slot.sort_keys_a;
-        id<MTLBuffer> vals_out = even ? slot.sort_vals_b : slot.sort_vals_a;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:slot.counters offset:0 atIndex:2];
-        [enc setBuffer:keys_in offset:0 atIndex:3];
-        [enc setBuffer:vals_in offset:0 atIndex:4];
-        [enc setBuffer:slot.radix_hist offset:0 atIndex:5];
-        [enc setBuffer:slot.radix_bucket_totals offset:0 atIndex:6];
-        [enc setBuffer:keys_out offset:0 atIndex:7];
-        [enc setBuffer:vals_out offset:0 atIndex:8];
-        [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                               indirectBufferOffset:off_blocks
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      }
-      barrier();
-    }
-
-    // Stage 3c-1..5: Run-length cluster span detection & compaction
-    [enc setComputePipelineState:pso.cluster_cnt];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.sort_keys_a offset:0 atIndex:2];
-      [enc setBuffer:slot.radix_hist offset:0 atIndex:3];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffEdgeSort
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-    barrier();
-
-    [enc setComputePipelineState:pso.cluster_scan];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.radix_hist offset:0 atIndex:2];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffEdgeScanT
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-    barrier();
-
-    [enc setComputePipelineState:pso.cluster_bounds];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.sort_keys_a offset:0 atIndex:2];
-      [enc setBuffer:slot.radix_hist offset:0 atIndex:3];
-      [enc setBuffer:slot.sort_keys_b offset:0 atIndex:4];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffEdgeSort
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-    barrier();
-
-    [enc setComputePipelineState:pso.cluster_flt];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.sort_keys_a offset:0 atIndex:1];
-      [enc setBuffer:slot.radix_hist offset:0 atIndex:2];
-      [enc setBuffer:slot.sort_keys_b offset:0 atIndex:3];
-      [enc setBuffer:slot.cluster_spans offset:0 atIndex:4];
-      [enc setBuffer:slot.counters offset:0 atIndex:5];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffEdgeSort
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-    barrier();
-
-    [enc setComputePipelineState:pso.cluster_args];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    }
-    barrier();
-
-    // Stage 4a: Line fitting & quad extraction
-    [enc setComputePipelineState:pso.fit_quads];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.cluster_spans offset:0 atIndex:1];
-      [enc setBuffer:slot.sort_vals_a offset:0 atIndex:2];
-      [enc setBuffer:slot.edge_points offset:0 atIndex:3];
-      [enc setBuffer:slot.candidate_quads offset:0 atIndex:4];
-      [enc setBuffer:slot.counters offset:0 atIndex:5];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffClusters
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-    barrier();
-
-    // Stage 4b: Write quads_tg indirect args
-    [enc setComputePipelineState:pso.quad_args];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    }
-    barrier();
-
-    // Stage 5: Optional full-res subpixel gradient edge refinement
-    if (config.refine_edges) {
-      [enc setComputePipelineState:pso.refine_edges];
-      for (size_t k = 0; k < K; ++k) {
-        auto& slot = *prep[k].slot;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].full_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:slot.candidate_quads offset:0 atIndex:2];
-        [enc setBuffer:slot.counters offset:0 atIndex:3];
-        [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                               indirectBufferOffset:kOffQuads
-                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-      }
-      barrier();
-    }
-
-    // Stage 6a: Homography, gray-model bit sampling & parallel Hamming decode
-    [enc setComputePipelineState:pso.decode];
-    [enc setBuffer:family_buffers.family_descs offset:0 atIndex:3];
-    [enc setBuffer:family_buffers.family_codes offset:0 atIndex:4];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:prep[k].full_gray_buf offset:0 atIndex:1];
-      [enc setBuffer:slot.candidate_quads offset:0 atIndex:2];
-      [enc setBuffer:slot.detections offset:0 atIndex:5];
-      [enc setBuffer:slot.counters offset:0 atIndex:6];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffQuads
-                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    }
-    barrier();
-
-    // Stage 6b: Write nms_tg indirect args
-    [enc setComputePipelineState:pso.nms_args];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.counters offset:0 atIndex:1];
-      [enc setBuffer:slot.indirect_args offset:0 atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    }
-    barrier();
-
-    // Stage 7: GPU NMS deduplication (also writes photometric_tg indirect args)
-    [enc setComputePipelineState:pso.nms];
-    for (size_t k = 0; k < K; ++k) {
-      auto& slot = *prep[k].slot;
-      [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-      [enc setBuffer:slot.detections offset:0 atIndex:1];
-      [enc setBuffer:slot.counters offset:0 atIndex:2];
-      [enc setBuffer:slot.indirect_args offset:0 atIndex:3];
-      [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                             indirectBufferOffset:kOffNms
-                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    }
-
-    // Stage 6.5 (optional): Single-CB Direct Interior-Edge Photometric Refinement
-    if (config.refine_photometric_interior) {
-      barrier();
-      [enc setComputePipelineState:pso.photometric];
-      [enc setBuffer:family_buffers.family_descs offset:0 atIndex:2];
-      [enc setBuffer:family_buffers.family_codes offset:0 atIndex:3];
-      for (size_t k = 0; k < K; ++k) {
-        auto& slot = *prep[k].slot;
-        [enc setBytes:&prep[k].params length:sizeof(GpuFrameParams) atIndex:0];
-        [enc setBuffer:prep[k].full_gray_buf offset:0 atIndex:1];
-        [enc setBuffer:slot.detections offset:0 atIndex:4];
-        [enc setBuffer:slot.counters offset:0 atIndex:5];
-        [enc dispatchThreadgroupsWithIndirectBuffer:slot.indirect_args
-                               indirectBufferOffset:kOffPhotometric
-                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-      }
-    }
-
-    [enc endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
     const auto wall_end = std::chrono::steady_clock::now();
 
-    if (cb.status == MTLCommandBufferStatusError) {
-      std::string msg = cb.error ? std::string(cb.error.localizedDescription.UTF8String)
-                                 : "unknown Metal execution error";
-      throw std::runtime_error("Metal batch command buffer failed: " + msg);
+    double total_gpu_ms = 0.0;
+    for (size_t k = 0; k < K; ++k) {
+      if (!spun_early && cbs[k].status == MTLCommandBufferStatusError) {
+        std::string msg = cbs[k].error ? std::string(cbs[k].error.localizedDescription.UTF8String)
+                                       : "unknown Metal execution error";
+        throw std::runtime_error("Metal batch command buffer failed: " + msg);
+      }
+      if (!spun_early && cbs[k].GPUEndTime > cbs[k].GPUStartTime) {
+        total_gpu_ms += (cbs[k].GPUEndTime - cbs[k].GPUStartTime) * 1000.0;
+      }
     }
 
     const double batch_wall_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
-    const double batch_gpu_ms = (cb.GPUEndTime > cb.GPUStartTime)
-                                    ? (cb.GPUEndTime - cb.GPUStartTime) * 1000.0
-                                    : 0.0;
+    const double batch_gpu_ms = total_gpu_ms;
     const double inv_k = 1.0 / static_cast<double>(K);
 
     std::vector<DetectionResult> results(K);
@@ -2444,7 +2326,7 @@ struct GpuAprilTagDetector::Impl {
       res.stats.edge_points = c->edge_point_count;
       res.stats.clusters = c->cluster_count;
       res.stats.candidate_quads = c->candidate_quad_count;
-      res.stats.raw_detections = c->raw_detection_count;
+      res.stats.raw_detections = std::min(c->raw_detection_count, slot.max_detections);
       res.stats.final_detections = c->final_detection_count;
       res.stats.overflow_flags = c->overflow_flags;
       res.stats.timings.upload_ms = prep[k].upload_ms;
@@ -2453,7 +2335,8 @@ struct GpuAprilTagDetector::Impl {
 
       if (config.capture_debug_buffers) {
         Submission fake_sub{};
-        fake_sub.slot_idx = slot_idxs[k];
+        fake_sub.slot_idx = acqs[k].idx;
+        fake_sub.slot = acqs[k].ptr;
         fake_sub.tiles_x = prep[k].tiles_x;
         fake_sub.tiles_y = prep[k].tiles_y;
         fake_sub.work_w = prep[k].work_w;
@@ -2462,11 +2345,33 @@ struct GpuAprilTagDetector::Impl {
       }
 
       read_detections_from_slot(std::min(c->final_detection_count, slot.max_detections), gpu_dets, res);
-      if (K == 1u) {
+      if (K == 1u && allow_single_temporal) {
         update_temporal_hints_from_result(res, prep[k].tiles_x, prep[k].tiles_y);
       }
     }
+
+    if (config.roi.mode == RoiMode::DirectEsmTracking && allow_single_temporal) {
+      std::lock_guard<std::mutex> lock(temporal_mutex);
+      batch_esm.resize(K);
+      for (size_t k = 0; k < K; ++k) {
+        update_esm_state_locked(batch_esm[k], results[k], prep[k].fid,
+                                inputs[k].width, inputs[k].height, /*was_esm=*/false);
+      }
+    }
     return results;
+  }
+
+  std::vector<DetectionResult> execute_batch(const SmallBuf<BatchInputDesc>& inputs,
+                                             const SmallBuf<AcquiredSlot>& acqs) {
+    if (inputs.empty()) return {};
+    std::vector<DetectionResult> esm_results;
+    if (try_execute_batch_esm(inputs, acqs, esm_results)) {
+      return esm_results;
+    }
+    if (config.pipeline_mode == PipelineMode::SparseMegakernel && !config.capture_debug_buffers) {
+      return execute_batch_sparse(inputs, acqs);
+    }
+    return execute_batch_dense(inputs, acqs, /*allow_single_temporal=*/true);
   }
 };
 
@@ -2507,6 +2412,11 @@ uint64_t AsyncTicket::frame_id() const noexcept { return impl_ ? impl_->sub.fram
 
 bool AsyncTicket::is_ready() const {
   if (!impl_ || !impl_->sub.cmd_buf) return true;
+  if (impl_->sub.spin_target > 0u && impl_->sub.slot && impl_->sub.slot->sync_event) {
+    if (impl_->sub.slot->sync_event.signaledValue >= impl_->sub.spin_target) {
+      return true;
+    }
+  }
   return impl_->sub.cmd_buf.status == MTLCommandBufferStatusCompleted ||
          impl_->sub.cmd_buf.status == MTLCommandBufferStatusError;
 }
@@ -2520,7 +2430,9 @@ DetectionResult AsyncTicket::wait() {
     AsyncTicket::Impl* p;
     ~ReleaseGuard() { p->release_once(); }
   } guard{impl_.get()};
-  return impl_->owner->collect_submission(impl_->sub);
+  @autoreleasepool {
+    return impl_->owner->collect_submission(impl_->sub);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2582,14 +2494,18 @@ void GpuAprilTagDetector::warmup(uint32_t width, uint32_t height) {
           std::max(1u, static_cast<uint32_t>(std::floor(width / impl_->config.quad_decimate)));
       const uint32_t work_h =
           std::max(1u, static_cast<uint32_t>(std::floor(height / impl_->config.quad_decimate)));
+      const bool need_work_copy = (impl_->config.quad_decimate > 1.0f) || (impl_->config.quad_sigma != 0.0f);
+      const bool need_pyr2x = (impl_->config.roi.mode != RoiMode::Disabled) &&
+                              (impl_->config.quad_decimate <= 1.0f) && (work_w >= 1280u);
       for (auto& slot : impl_->slots) {
-        slot->ensure_capacity(impl_->ctx.device(), width, height, work_w, work_h, impl_->config.roi.tile_size);
+        slot->ensure_capacity(impl_->ctx.device(), width, height, work_w, work_h, impl_->config.roi.tile_size,
+                              need_work_copy, need_pyr2x);
       }
     }
   }
   auto dummy = allocate_shared_image(width, height, 64);
   std::memset(dummy.data(), 128, dummy.size_bytes());
-  if (impl_->ctx.all_pipeline_kernels_ready()) {
+  if (impl_->pipeline_ready) {
     (void)detect(dummy);
     reset_temporal_roi();
   }
@@ -2605,29 +2521,21 @@ DetectionResult GpuAprilTagDetector::detect(const ImageView& image,
     throw std::invalid_argument("GpuAprilTagDetector::detect received empty ImageView");
   }
   @autoreleasepool {
-    const uint32_t slot_idx = impl_->acquire_slot();
+    const auto acq = impl_->acquire_slot();
     struct SlotGuard {
       Impl* owner;
       uint32_t idx;
       ~SlotGuard() { owner->release_slot(idx); }
-    } guard{impl_.get(), slot_idx};
-
-    auto& slot = impl_->get_slot(slot_idx);
-    if (impl_->config.pipeline_mode != PipelineMode::SparseMegakernel || !external_rois.empty() ||
-        impl_->config.capture_debug_buffers) {
-      const uint32_t work_w =
-          std::max(1u, static_cast<uint32_t>(std::floor(image.width / impl_->config.quad_decimate)));
-      const uint32_t work_h =
-          std::max(1u, static_cast<uint32_t>(std::floor(image.height / impl_->config.quad_decimate)));
-      slot.ensure_capacity(impl_->ctx.device(), image.width, image.height, work_w, work_h,
-                           impl_->config.roi.tile_size);
-    }
+    } guard{impl_.get(), acq.idx};
 
     uint32_t stride = 0;
     double upload_ms = 0.0;
-    id<MTLBuffer> in_buf = slot.prepare_input_buffer(impl_->ctx.device(), image, stride, upload_ms);
-    auto sub =
-        impl_->submit_frame(in_buf, image.width, image.height, stride, slot_idx, upload_ms, external_rois);
+    id<MTLBuffer> in_buf = acq.ptr->prepare_input_buffer(impl_->ctx.device(), image, stride, upload_ms);
+    // For NoCopy wrappers over caller-owned host pointers, wait for full Metal CB retirement
+    // before returning so the caller can immediately free/reuse view.data safely.
+    const bool allow_spin = (in_buf == acq.ptr->input_staging);
+    auto sub = impl_->submit_frame(in_buf, image.width, image.height, stride, acq, upload_ms, external_rois,
+                                   /*force_full=*/false, /*override_fid=*/UINT64_MAX, allow_spin);
     return impl_->collect_submission(sub);
   }
 }
@@ -2642,15 +2550,15 @@ DetectionResult GpuAprilTagDetector::detect(const SharedImageBuffer& image,
     throw std::invalid_argument("GpuAprilTagDetector::detect received invalid SharedImageBuffer");
   }
   @autoreleasepool {
-    const uint32_t slot_idx = impl_->acquire_slot();
+    const auto acq = impl_->acquire_slot();
     struct SlotGuard {
       Impl* owner;
       uint32_t idx;
       ~SlotGuard() { owner->release_slot(idx); }
-    } guard{impl_.get(), slot_idx};
+    } guard{impl_.get(), acq.idx};
 
     auto sub = impl_->submit_frame(image.impl_->buffer, image.impl_->width, image.impl_->height,
-                                   image.impl_->stride, slot_idx, 0.0, external_rois);
+                                   image.impl_->stride, acq, 0.0, external_rois);
     return impl_->collect_submission(sub);
   }
 }
@@ -2665,16 +2573,16 @@ AsyncTicket GpuAprilTagDetector::detect_async(const SharedImageBuffer& image,
     throw std::invalid_argument("GpuAprilTagDetector::detect_async received invalid SharedImageBuffer");
   }
   @autoreleasepool {
-    const uint32_t slot_idx = impl_->acquire_slot();
+    const auto acq = impl_->acquire_slot();
     try {
       auto sub = impl_->submit_frame(image.impl_->buffer, image.impl_->width, image.impl_->height,
-                                     image.impl_->stride, slot_idx, 0.0, external_rois);
+                                     image.impl_->stride, acq, 0.0, external_rois);
       auto ticket_impl = std::make_unique<AsyncTicket::Impl>();
       ticket_impl->owner = impl_.get();
       ticket_impl->sub = std::move(sub);
       return AsyncTicket(std::move(ticket_impl));
     } catch (...) {
-      impl_->release_slot(slot_idx);
+      impl_->release_slot(acq.idx);
       throw;
     }
   }
@@ -2703,36 +2611,26 @@ std::vector<DetectionResult> GpuAprilTagDetector::detect_batch(
   }
 
   @autoreleasepool {
-    auto slot_idxs = impl_->acquire_slots(views.size());
+    auto acqs = impl_->acquire_slots(views.size());
     struct SlotsGuard {
       Impl* owner;
-      const std::vector<uint32_t>* idxs;
-      ~SlotsGuard() { owner->release_slots(*idxs); }
-    } guard{impl_.get(), &slot_idxs};
+      const SmallBuf<Impl::AcquiredSlot>* slots;
+      ~SlotsGuard() { owner->release_slots(*slots); }
+    } guard{impl_.get(), &acqs};
 
-    std::vector<Impl::BatchInputDesc> inputs(views.size());
+    SmallBuf<Impl::BatchInputDesc> inputs(views.size());
     for (size_t k = 0; k < views.size(); ++k) {
-      auto& slot = impl_->get_slot(slot_idxs[k]);
-      if (impl_->config.pipeline_mode != PipelineMode::SparseMegakernel ||
-          impl_->config.capture_debug_buffers) {
-        const uint32_t work_w =
-            std::max(1u, static_cast<uint32_t>(std::floor(views[k].width / impl_->config.quad_decimate)));
-        const uint32_t work_h =
-            std::max(1u, static_cast<uint32_t>(std::floor(views[k].height / impl_->config.quad_decimate)));
-        slot.ensure_capacity(impl_->ctx.device(), views[k].width, views[k].height, work_w, work_h,
-                             impl_->config.roi.tile_size);
-      }
-
       uint32_t stride = 0;
       double upload_ms = 0.0;
-      inputs[k].full_gray_buf = slot.prepare_input_buffer(impl_->ctx.device(), views[k], stride, upload_ms);
+      inputs[k].full_gray_buf = acqs[k].ptr->prepare_input_buffer(impl_->ctx.device(), views[k], stride, upload_ms);
       inputs[k].width = views[k].width;
       inputs[k].height = views[k].height;
       inputs[k].stride = stride;
       inputs[k].upload_ms = upload_ms;
+      inputs[k].is_external_nocopy = (inputs[k].full_gray_buf != acqs[k].ptr->input_staging);
       inputs[k].camera = per_cam_intrinsics.empty() ? impl_->config.camera : per_cam_intrinsics[k];
     }
-    return impl_->execute_batch(inputs, slot_idxs);
+    return impl_->execute_batch(inputs, acqs);
   }
 }
 
@@ -2760,14 +2658,14 @@ std::vector<DetectionResult> GpuAprilTagDetector::detect_batch(
   }
 
   @autoreleasepool {
-    auto slot_idxs = impl_->acquire_slots(views.size());
+    auto acqs = impl_->acquire_slots(views.size());
     struct SlotsGuard {
       Impl* owner;
-      const std::vector<uint32_t>* idxs;
-      ~SlotsGuard() { owner->release_slots(*idxs); }
-    } guard{impl_.get(), &slot_idxs};
+      const SmallBuf<Impl::AcquiredSlot>* slots;
+      ~SlotsGuard() { owner->release_slots(*slots); }
+    } guard{impl_.get(), &acqs};
 
-    std::vector<Impl::BatchInputDesc> inputs(views.size());
+    SmallBuf<Impl::BatchInputDesc> inputs(views.size());
     for (size_t k = 0; k < views.size(); ++k) {
       const auto* sb = views[k];
       inputs[k].full_gray_buf = sb->impl_->buffer;
@@ -2777,7 +2675,7 @@ std::vector<DetectionResult> GpuAprilTagDetector::detect_batch(
       inputs[k].upload_ms = 0.0;
       inputs[k].camera = per_cam_intrinsics.empty() ? impl_->config.camera : per_cam_intrinsics[k];
     }
-    return impl_->execute_batch(inputs, slot_idxs);
+    return impl_->execute_batch(inputs, acqs);
   }
 }
 
@@ -2796,10 +2694,8 @@ void GpuAprilTagDetector::reset_temporal_roi() {
   std::lock_guard<std::mutex> lock(impl_->temporal_mutex);
   impl_->last_temporal_hints.clear();
   impl_->temporal_frames_since_refresh = 0;
-  impl_->esm_tracks.clear();
-  impl_->esm_frames_since_refresh = 0;
-  impl_->esm_last_full_w = 0;
-  impl_->esm_last_full_h = 0;
+  impl_->single_esm = {};
+  impl_->batch_esm.clear();
 }
 
 void GpuAprilTagDetector::add_custom_family(const TagFamilySpec& spec) {
