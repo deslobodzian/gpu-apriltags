@@ -61,9 +61,9 @@ static inline float s0_sample_bilinear_clamped(
 
 static inline int s0_macro_pool_radius(uint32_t work_width)
 {
-  // R = 6 tiles (208px window) @ 720p/1080p; scales up to R = 10 tiles (336px window) @ 4K
-  // to bridge double-black-cell moats on 640px+ tags while keeping 1D stripes strictly rank-1.
-  return int(clamp(work_width / 320u, 6u, 10u));
+  // R = 6 tiles @ 640p/720p, R = 10 tiles (336px window) @ 1080p, up to R = 12 tiles (400px window) @ 4K
+  // to bridge 2-cell black interior moats on 460-640px+ tags while keeping 1D stripes strictly rank-1.
+  return int(clamp(work_width / 192u, 6u, 12u));
 }
 
 // ============================================================================
@@ -98,10 +98,18 @@ kernel void decimate_and_blur(
       // Subpixel-exact 2x2 box average centered at (2*wx + 1.0, 2*wy + 1.0)
       int bx = int(gid.x * 2u);
       int by = int(gid.y * 2u);
-      uint32_t s = uint32_t(s0_load_clamped(full_gray, bx,     by,     fw, fh, fstride))
-                 + uint32_t(s0_load_clamped(full_gray, bx + 1, by,     fw, fh, fstride))
-                 + uint32_t(s0_load_clamped(full_gray, bx,     by + 1, fw, fh, fstride))
-                 + uint32_t(s0_load_clamped(full_gray, bx + 1, by + 1, fw, fh, fstride));
+      uint32_t s;
+      if (bx + 1 < fw && by + 1 < fh) {
+        uint32_t r0 = uint32_t(by) * fstride + uint32_t(bx);
+        uint32_t r1 = r0 + fstride;
+        s = uint32_t(full_gray[r0]) + uint32_t(full_gray[r0 + 1u])
+          + uint32_t(full_gray[r1]) + uint32_t(full_gray[r1 + 1u]);
+      } else {
+        s = uint32_t(s0_load_clamped(full_gray, bx,     by,     fw, fh, fstride))
+          + uint32_t(s0_load_clamped(full_gray, bx + 1, by,     fw, fh, fstride))
+          + uint32_t(s0_load_clamped(full_gray, bx,     by + 1, fw, fh, fstride))
+          + uint32_t(s0_load_clamped(full_gray, bx + 1, by + 1, fw, fh, fstride));
+      }
       out_v = uint8_t((s + 2u) >> 2u);
     } else {
       // General decimation factor: bilinear sample at exact mapped pixel center
@@ -363,10 +371,19 @@ kernel void roi_score_tiles(
   const int base_x = tile_ox - 1;
   const int base_y = tile_oy - 1;
 
-  for (uint idx = t_idx; idx < 324u; idx += 64u) {
-    uint py = idx / 18u;
-    uint px = idx % 18u;
-    patch[py][px] = s0_load_clamped(work_gray, base_x + int(px), base_y + int(py), W, H, params.work_stride);
+  const bool interior_patch = (base_x >= 0 && base_y >= 0 && base_x + 18 <= W && base_y + 18 <= H);
+  if (interior_patch) {
+    for (uint idx = t_idx; idx < 324u; idx += 64u) {
+      uint py = idx / 18u;
+      uint px = idx - py * 18u;
+      patch[py][px] = work_gray[uint32_t(base_y + int(py)) * params.work_stride + uint32_t(base_x + int(px))];
+    }
+  } else {
+    for (uint idx = t_idx; idx < 324u; idx += 64u) {
+      uint py = idx / 18u;
+      uint px = idx - py * 18u;
+      patch[py][px] = s0_load_clamped(work_gray, base_x + int(px), base_y + int(py), W, H, params.work_stride);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -481,28 +498,47 @@ kernel void roi_score_tiles(
 // ============================================================================
 // 0b-macro step 1. roi_tensor_pool_h
 // Horizontal separable box sum of unit-normalized per-tile structure tensors.
+// Uses threadgroup SRAM row caching (16x40 half4 = 5 KB) to cut global reads ~8x.
 // ============================================================================
 kernel void roi_tensor_pool_h(
     constant GpuFrameParams& params       [[buffer(0)]],
     device const half4*      roi_tensor_a [[buffer(1)]],
     device half4*            roi_tensor_b [[buffer(2)]],
-    uint2                    gid          [[thread_position_in_grid]])
+    uint2                    gid          [[thread_position_in_grid]],
+    uint2                    lid          [[thread_position_in_threadgroup]],
+    uint2                    tg_id        [[threadgroup_position_in_grid]],
+    uint2                    tg_size      [[threads_per_threadgroup]])
 {
+  // Max R = 12 -> tile width 16 + 2*12 = 40 elements per row
+  threadgroup half4 s_row[16][40];
+
+  const int R = s0_macro_pool_radius(params.work_width);
+  const int tx_cnt = int(params.tiles_x);
+  const int ty_cnt = int(params.tiles_y);
+  const int tile_x0 = int(tg_id.x * 16u);
+  const int gy = int(tg_id.y * 16u + lid.y);
+  const int step_x = int(tg_size.x);
+  const int row_len = step_x + 2 * R;
+
+  if (gy < ty_cnt) {
+    const uint32_t row = uint32_t(gy) * params.tiles_x;
+    for (int lx = int(lid.x); lx < row_len; lx += step_x) {
+      int gx = tile_x0 + lx - R;
+      s_row[lid.y][lx] = (gx >= 0 && gx < tx_cnt) ? roi_tensor_a[row + uint32_t(gx)] : half4(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
   if (gid.x >= params.tiles_x || gid.y >= params.tiles_y) {
     return;
   }
 
-  const int R = s0_macro_pool_radius(params.work_width);
-  const int tx_max = int(params.tiles_x) - 1;
-  const int x0 = max(0, int(gid.x) - R);
-  const int x1 = min(tx_max, int(gid.x) + R);
-  const uint32_t row = gid.y * params.tiles_x;
-
   float4 acc = float4(0.0f);
-  for (int x = x0; x <= x1; ++x) {
-    acc += float4(roi_tensor_a[row + uint32_t(x)]);
+  const int c = int(lid.x) + R;
+  for (int d = -R; d <= R; ++d) {
+    acc += float4(s_row[lid.y][c + d]);
   }
-  roi_tensor_b[row + gid.x] = half4(acc);
+  roi_tensor_b[gid.y * params.tiles_x + gid.x] = half4(acc);
 }
 
 // ============================================================================
@@ -515,14 +551,56 @@ kernel void roi_tensor_pool_v_gate(
     constant GpuFrameParams& params        [[buffer(0)]],
     device const half4*      roi_tensor_b  [[buffer(1)]],
     device uint8_t*          tile_mask_raw [[buffer(2)]],
-    uint2                    gid           [[thread_position_in_grid]])
+    uint2                    gid           [[thread_position_in_grid]],
+    uint2                    lid           [[thread_position_in_threadgroup]],
+    uint2                    tg_id         [[threadgroup_position_in_grid]],
+    uint2                    tg_size       [[threads_per_threadgroup]])
 {
-  if (gid.x >= params.tiles_x || gid.y >= params.tiles_y) {
+  threadgroup half4 s_col[40][16];
+  threadgroup atomic_uint s_need_pool;
+
+  const bool in_bounds = (gid.x < params.tiles_x && gid.y < params.tiles_y);
+  const uint32_t idx = in_bounds ? (gid.y * params.tiles_x + gid.x) : 0u;
+  const uint8_t flags = in_bounds ? tile_mask_raw[idx] : 0u;
+  const bool need_macro = in_bounds && ((flags & 1u) != 0u) && ((flags & 2u) == 0u);
+
+  if (lid.x == 0u && lid.y == 0u) {
+    atomic_store_explicit(&s_need_pool, 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (need_macro) {
+    atomic_store_explicit(&s_need_pool, 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (atomic_load_explicit(&s_need_pool, memory_order_relaxed) == 0u) {
+    if (in_bounds) {
+      tile_mask_raw[idx] = ((flags & 1u) != 0u && (flags & 2u) != 0u) ? 1u : 0u;
+    }
     return;
   }
 
-  const uint32_t idx = gid.y * params.tiles_x + gid.x;
-  const uint8_t flags = tile_mask_raw[idx];
+  const int R = s0_macro_pool_radius(params.work_width);
+  const int ty_cnt = int(params.tiles_y);
+  const int tile_y0 = int(tg_id.y * 16u);
+  const int gx = int(tg_id.x * 16u + lid.x);
+  const int step_y = int(tg_size.y);
+  const int col_len = step_y + 2 * R;
+
+  if (gx < int(params.tiles_x)) {
+    for (int ly = int(lid.y); ly < col_len; ly += step_y) {
+      int gy = tile_y0 + ly - R;
+      s_col[ly][lid.x] = (gy >= 0 && gy < ty_cnt)
+          ? roi_tensor_b[uint32_t(gy) * params.tiles_x + uint32_t(gx)]
+          : half4(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (!in_bounds) {
+    return;
+  }
 
   // Reject tiles that have no local sharp edges themselves
   if ((flags & 1u) == 0u) {
@@ -536,14 +614,10 @@ kernel void roi_tensor_pool_v_gate(
     return;
   }
 
-  const int R = s0_macro_pool_radius(params.work_width);
-  const int ty_max = int(params.tiles_y) - 1;
-  const int y0 = max(0, int(gid.y) - R);
-  const int y1 = min(ty_max, int(gid.y) + R);
-
   float4 acc = float4(0.0f);
-  for (int y = y0; y <= y1; ++y) {
-    acc += float4(roi_tensor_b[uint32_t(y) * params.tiles_x + gid.x]);
+  const int c = int(lid.y) + R;
+  for (int d = -R; d <= R; ++d) {
+    acc += float4(s_col[c + d][lid.x]);
   }
 
   const float tr = acc.x + acc.y;

@@ -473,27 +473,182 @@ static inline bool s6b_solve_plane(
   return isfinite(C_out[2]);
 }
 
-static inline bool s6b_cholesky_8x8_tg(threadgroup const float* A, threadgroup float* L)
+static inline uint s6b_sym_idx(uint i, uint j)
 {
-  for (uint k = 0u; k < 64u; ++k) L[k] = 0.0f;
-  for (uint i = 0u; i < 8u; ++i) {
-    for (uint j = 0u; j <= i; ++j) {
-      float s = A[i * 8u + j];
-      for (uint k = 0u; k < j; ++k) {
-        s -= L[i * 8u + k] * L[j * 8u + k];
-      }
-      if (i == j) {
-        if (!(s > 1e-12f) || !isfinite(s)) return false;
-        L[i * 8u + i] = sqrt(s);
-      } else {
-        L[i * 8u + j] = s / L[j * 8u + j];
-      }
-    }
-  }
+  uint a = min(i, j);
+  uint b = max(i, j);
+  return ((a * (15u - a)) >> 1) + b;
+}
+
+// 8-lane SIMD-register 8x8 Cholesky factorization (must be called uniformly by all 32
+// lanes of one SIMD group). Lane i (0..7) inputs row i of symmetric SPD matrix A in
+// (r0..r7) and outputs row i of lower-triangular Cholesky factor L in (l0..l7).
+// Zero threadgroup barriers and zero SRAM accesses during factorization!
+static inline bool s6b_cholesky_8x8_simd(
+    uint lane,
+    float r0, float r1, float r2, float r3,
+    float r4, float r5, float r6, float r7,
+    thread float& l0, thread float& l1, thread float& l2, thread float& l3,
+    thread float& l4, thread float& l5, thread float& l6, thread float& l7)
+{
+  float d, lkk, inv_lkk;
+
+  // k = 0
+  d = simd_shuffle(r0, 0u);
+  if (!(d > 1e-12f) || !isfinite(d)) return false;
+  lkk = sqrt(d); inv_lkk = 1.0f / lkk;
+  l0 = (lane == 0u) ? lkk : (r0 * inv_lkk);
+  r1 -= l0 * simd_shuffle(l0, 1u);
+  r2 -= l0 * simd_shuffle(l0, 2u);
+  r3 -= l0 * simd_shuffle(l0, 3u);
+  r4 -= l0 * simd_shuffle(l0, 4u);
+  r5 -= l0 * simd_shuffle(l0, 5u);
+  r6 -= l0 * simd_shuffle(l0, 6u);
+  r7 -= l0 * simd_shuffle(l0, 7u);
+
+  // k = 1
+  d = simd_shuffle(r1, 1u);
+  if (!(d > 1e-12f) || !isfinite(d)) return false;
+  lkk = sqrt(d); inv_lkk = 1.0f / lkk;
+  l1 = (lane < 1u) ? 0.0f : ((lane == 1u) ? lkk : (r1 * inv_lkk));
+  r2 -= l1 * simd_shuffle(l1, 2u);
+  r3 -= l1 * simd_shuffle(l1, 3u);
+  r4 -= l1 * simd_shuffle(l1, 4u);
+  r5 -= l1 * simd_shuffle(l1, 5u);
+  r6 -= l1 * simd_shuffle(l1, 6u);
+  r7 -= l1 * simd_shuffle(l1, 7u);
+
+  // k = 2
+  d = simd_shuffle(r2, 2u);
+  if (!(d > 1e-12f) || !isfinite(d)) return false;
+  lkk = sqrt(d); inv_lkk = 1.0f / lkk;
+  l2 = (lane < 2u) ? 0.0f : ((lane == 2u) ? lkk : (r2 * inv_lkk));
+  r3 -= l2 * simd_shuffle(l2, 3u);
+  r4 -= l2 * simd_shuffle(l2, 4u);
+  r5 -= l2 * simd_shuffle(l2, 5u);
+  r6 -= l2 * simd_shuffle(l2, 6u);
+  r7 -= l2 * simd_shuffle(l2, 7u);
+
+  // k = 3
+  d = simd_shuffle(r3, 3u);
+  if (!(d > 1e-12f) || !isfinite(d)) return false;
+  lkk = sqrt(d); inv_lkk = 1.0f / lkk;
+  l3 = (lane < 3u) ? 0.0f : ((lane == 3u) ? lkk : (r3 * inv_lkk));
+  r4 -= l3 * simd_shuffle(l3, 4u);
+  r5 -= l3 * simd_shuffle(l3, 5u);
+  r6 -= l3 * simd_shuffle(l3, 6u);
+  r7 -= l3 * simd_shuffle(l3, 7u);
+
+  // k = 4
+  d = simd_shuffle(r4, 4u);
+  if (!(d > 1e-12f) || !isfinite(d)) return false;
+  lkk = sqrt(d); inv_lkk = 1.0f / lkk;
+  l4 = (lane < 4u) ? 0.0f : ((lane == 4u) ? lkk : (r4 * inv_lkk));
+  r5 -= l4 * simd_shuffle(l4, 5u);
+  r6 -= l4 * simd_shuffle(l4, 6u);
+  r7 -= l4 * simd_shuffle(l4, 7u);
+
+  // k = 5
+  d = simd_shuffle(r5, 5u);
+  if (!(d > 1e-12f) || !isfinite(d)) return false;
+  lkk = sqrt(d); inv_lkk = 1.0f / lkk;
+  l5 = (lane < 5u) ? 0.0f : ((lane == 5u) ? lkk : (r5 * inv_lkk));
+  r6 -= l5 * simd_shuffle(l5, 6u);
+  r7 -= l5 * simd_shuffle(l5, 7u);
+
+  // k = 6
+  d = simd_shuffle(r6, 6u);
+  if (!(d > 1e-12f) || !isfinite(d)) return false;
+  lkk = sqrt(d); inv_lkk = 1.0f / lkk;
+  l6 = (lane < 6u) ? 0.0f : ((lane == 6u) ? lkk : (r6 * inv_lkk));
+  r7 -= l6 * simd_shuffle(l6, 7u);
+
+  // k = 7
+  d = simd_shuffle(r7, 7u);
+  if (!(d > 1e-12f) || !isfinite(d)) return false;
+  l7 = (lane == 7u) ? sqrt(d) : 0.0f;
   return true;
 }
 
-// Solve L * L^T * x = b using register-only float4 pairs (zero thread-local array!).
+// 8-lane SIMD-register forward + backward Cholesky solve L * L^T * x = rhs.
+// Returns broadcast solution (x0, x1) in all lanes of the SIMD group.
+static inline void s6b_cholesky_solve_8x8_simd(
+    uint lane,
+    float l0, float l1, float l2, float l3,
+    float l4, float l5, float l6, float l7,
+    float rhs_i,
+    thread float4& x0,
+    thread float4& x1)
+{
+  // Forward substitution: L * y = rhs
+  float y = rhs_i;
+  float y_out = 0.0f;
+  float yk;
+
+  yk = simd_shuffle((lane == 0u) ? (y / l0) : 0.0f, 0u);
+  if (lane == 0u) y_out = yk; else y -= l0 * yk;
+
+  yk = simd_shuffle((lane == 1u) ? (y / l1) : 0.0f, 1u);
+  if (lane == 1u) y_out = yk; else if (lane > 1u) y -= l1 * yk;
+
+  yk = simd_shuffle((lane == 2u) ? (y / l2) : 0.0f, 2u);
+  if (lane == 2u) y_out = yk; else if (lane > 2u) y -= l2 * yk;
+
+  yk = simd_shuffle((lane == 3u) ? (y / l3) : 0.0f, 3u);
+  if (lane == 3u) y_out = yk; else if (lane > 3u) y -= l3 * yk;
+
+  yk = simd_shuffle((lane == 4u) ? (y / l4) : 0.0f, 4u);
+  if (lane == 4u) y_out = yk; else if (lane > 4u) y -= l4 * yk;
+
+  yk = simd_shuffle((lane == 5u) ? (y / l5) : 0.0f, 5u);
+  if (lane == 5u) y_out = yk; else if (lane > 5u) y -= l5 * yk;
+
+  yk = simd_shuffle((lane == 6u) ? (y / l6) : 0.0f, 6u);
+  if (lane == 6u) y_out = yk; else if (lane > 6u) y -= l6 * yk;
+
+  yk = simd_shuffle((lane == 7u) ? (y / l7) : 0.0f, 7u);
+  if (lane == 7u) y_out = yk;
+
+  // Backward substitution: L^T * x = y (3-step 8-lane xor butterfly per row)
+  float x = 0.0f;
+  float s;
+
+  if (lane == 7u) x = y_out / l7;
+
+  s = simd_shuffle(l6 * x, 7u);
+  if (lane == 6u) x = (y_out - s) / l6;
+
+  s = (lane > 5u && lane < 8u) ? (l5 * x) : 0.0f;
+  s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u); s += simd_shuffle_xor(s, 4u);
+  if (lane == 5u) x = (y_out - s) / l5;
+
+  s = (lane > 4u && lane < 8u) ? (l4 * x) : 0.0f;
+  s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u); s += simd_shuffle_xor(s, 4u);
+  if (lane == 4u) x = (y_out - s) / l4;
+
+  s = (lane > 3u && lane < 8u) ? (l3 * x) : 0.0f;
+  s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u); s += simd_shuffle_xor(s, 4u);
+  if (lane == 3u) x = (y_out - s) / l3;
+
+  s = (lane > 2u && lane < 8u) ? (l2 * x) : 0.0f;
+  s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u); s += simd_shuffle_xor(s, 4u);
+  if (lane == 2u) x = (y_out - s) / l2;
+
+  s = (lane > 1u && lane < 8u) ? (l1 * x) : 0.0f;
+  s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u); s += simd_shuffle_xor(s, 4u);
+  if (lane == 1u) x = (y_out - s) / l1;
+
+  s = (lane > 0u && lane < 8u) ? (l0 * x) : 0.0f;
+  s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u); s += simd_shuffle_xor(s, 4u);
+  if (lane == 0u) x = (y_out - s) / l0;
+
+  x0 = float4(simd_shuffle(x, 0u), simd_shuffle(x, 1u),
+              simd_shuffle(x, 2u), simd_shuffle(x, 3u));
+  x1 = float4(simd_shuffle(x, 4u), simd_shuffle(x, 5u),
+              simd_shuffle(x, 6u), simd_shuffle(x, 7u));
+}
+
+// Solve L * L^T * x = b using register-only float4 pairs (used for 8-lane matrix inverse).
 static inline void s6b_cholesky_solve_8x8_reg(
     threadgroup const float* L,
     float4 b0,
@@ -552,11 +707,12 @@ static inline bool s6b_check_quad_valid(
   return true;
 }
 
-static inline bool s6b_compose_homography_tg(
+static inline bool s6b_compose_homography_reg(
     threadgroup const float* H_cur,
     float4 dm0,
     float4 dm1,
-    threadgroup float* H_out)
+    thread float4& h0,
+    thread float4& h1)
 {
   float m0 = 1.0f + dm0.x, m1 = dm0.y,        m2 = dm0.z;
   float m3 = dm0.w,        m4 = 1.0f + dm1.x, m5 = dm1.y;
@@ -585,10 +741,16 @@ static inline bool s6b_compose_homography_tg(
       ( t6 - t7 + 1.0f) <= 1e-4f || (-t6 - t7 + 1.0f) <= 1e-4f) {
     return false;
   }
-  H_out[0] = t0; H_out[1] = t1; H_out[2] = t2;
-  H_out[3] = t3; H_out[4] = t4; H_out[5] = t5;
-  H_out[6] = t6; H_out[7] = t7; H_out[8] = 1.0f;
+  h0 = float4(t0, t1, t2, t3);
+  h1 = float4(t4, t5, t6, t7);
   return true;
+}
+
+static inline float2 s6b_project_reg(float4 h0, float4 h1, float u, float v)
+{
+  float inv_d = 1.0f / (h1.z * u + h1.w * v + 1.0f);
+  return float2((h0.x * u + h0.y * v + h0.z) * inv_d,
+                (h0.w * u + h1.x * v + h1.y) * inv_d);
 }
 
 // ===========================================================================
@@ -624,6 +786,8 @@ kernel void photometric_refine_detections(
   threadgroup float     s_avg_cell_px;
   threadgroup float     s_max_shift_sq;
   threadgroup float2    s_init_d[4];
+  threadgroup float2    s_cur_d[4];
+  threadgroup float2    s_cand_d[4];
   threadgroup float2    s_init_u[4];
   threadgroup float     s_H_init[9];
   threadgroup float     s_H_cur[9];
@@ -645,11 +809,12 @@ kernel void photometric_refine_detections(
   threadgroup float     s_stat_red[4][4];
   threadgroup float     s_A_mat[36];
   threadgroup float     s_b_vec[8];
-  threadgroup float     s_A8[64];
   threadgroup float     s_L8[64];
   threadgroup float     s_invA[64];
   threadgroup float     s_fim_stats[3];
   threadgroup float     s_cur_cost;
+  threadgroup float     s_init_fine_cost;
+  threadgroup float     s_init_fine_cnt;
   threadgroup float     s_lambda;
   threadgroup uint      s_cand_valid;
   threadgroup uint      s_stop_early;
@@ -694,6 +859,7 @@ kernel void photometric_refine_detections(
             s_border_start = (int(tw) - int(wb)) / 2;
             s_winding_sign = (darea >= 0.0f) ? 1.0f : -1.0f;
             s_init_d[0] = d0; s_init_d[1] = d1; s_init_d[2] = d2; s_init_d[3] = d3;
+            s_cur_d[0]  = d0; s_cur_d[1]  = d1; s_cur_d[2]  = d2; s_cur_d[3]  = d3;
             float min_e = min(min(length(d1 - d0), length(d2 - d1)),
                               min(length(d3 - d2), length(d0 - d3)));
             s_avg_cell_px = min_e / float(wb);
@@ -701,6 +867,8 @@ kernel void photometric_refine_detections(
             s_max_shift_sq = max_shift * max_shift;
             s_sigma_px = 0.65f;
             s_lambda = 5e-3f;
+            s_init_fine_cost = 0.0f;
+            s_init_fine_cnt = 0.0f;
             s_stop_early = 0u;
             s_use_coarse = 0u;
             s_did_accept = 0u;
@@ -852,8 +1020,8 @@ kernel void photometric_refine_detections(
       uint seg_i = idx_map / pts_per_seg;
       uint sub_i = idx_map - seg_i * pts_per_seg;
       float frac = (pts_per_seg == 3u)
-                       ? ((sub_i == 0u) ? 0.25f : ((sub_i == 1u) ? 0.50f : 0.75f))
-                       : ((pts_per_seg == 2u) ? ((sub_i == 0u) ? 0.30f : 0.70f) : 0.50f);
+                       ? ((sub_i == 0u) ? 0.30f : ((sub_i == 1u) ? 0.50f : 0.70f))
+                       : ((pts_per_seg == 2u) ? ((sub_i == 0u) ? 0.34f : 0.66f) : 0.50f);
       S6bSeg sg = s_segs[seg_i];
       s_samples[si] = S6bSample{sg.u0 + frac * sg.du, sg.v0 + frac * sg.dv, sg.nu, sg.nv, sg.asym};
     }
@@ -868,52 +1036,64 @@ kernel void photometric_refine_detections(
   const S6bSample sp1 = has_s1 ? s_samples[lid + 128u] : S6bSample{0, 0, 1, 0, 0};
   const uint max_iters = clamp(params.photometric_max_iters, 1u, 12u);
 
+  // Per-slot cached geometry/samples shared between sigma_px fit, LM Jacobian, and trial check.
+  float4 c_A0 = float4(0.0f), c_A1 = float4(0.0f);
+  float2 c_nd0 = float2(1.0f, 0.0f), c_nd1 = float2(1.0f, 0.0f);
+  float  c_Lpx0 = 0.0f, c_Lpx1 = 0.0f;
+  float  c_v0_0 = -1.0f, c_v0_1 = -1.0f;
+  float  c_g0 = 0.0f, c_g1 = 0.0f;
+
   // -------------------------------------------------------------------------
   // Step 2: Adaptive Coarse-to-Fine Huber/Cauchy LM-ESM Loop
   // -------------------------------------------------------------------------
   for (uint iter = 0u; iter < max_iters; ++iter) {
     const bool do_illum_fit = (iter == 0u) || ((s_use_coarse != 0u) && iter == 2u);
     if (do_illum_fit) {
+      // Cache each cell's intensity & geometry once across ipass = 0, 1 (2x fewer fetches!).
+      uint8_t cell_cv = 0u;
+      float cell_w0 = 0.0f, cell_tu = 0.0f, cell_tv = 0.0f, cell_val = -1.0f;
+      if (lid < total_cells) {
+        uint gy = lid / tw;
+        uint gx = lid - gy * tw;
+        cell_cv = s_grid[lid];
+        bool is_outer_ring = (gx == 0u || gx + 1u == tw || gy == 0u || gy + 1u == tw);
+        uint same_n = 0u;
+        if (gx > 0u && s_grid[lid - 1u] == cell_cv) same_n++;
+        if (gx + 1u < tw && s_grid[lid + 1u] == cell_cv) same_n++;
+        if (gy > 0u && s_grid[lid - tw] == cell_cv) same_n++;
+        if (gy + 1u < tw && s_grid[lid + tw] == cell_cv) same_n++;
+        cell_w0 = (is_outer_ring && !rev) ? 0.35f : (1.2f + 1.5f * float(same_n));
+
+        cell_tu = -1.0f + 2.0f * (float(int(gx) - bs) + 0.5f) * inv_wb;
+        cell_tv = -1.0f + 2.0f * (float(int(gy) - bs) + 0.5f) * inv_wb;
+        float2 pu = s6b_project_tg(s_H_cur, cell_tu, cell_tv);
+        float2 pd = use_dist ? s6b_distort(params, pu) : pu;
+        cell_val = s6b_sample_bilinear(
+            full_gray, params.full_width, params.full_height, params.full_stride, pd.x, pd.y);
+      }
+
       for (uint ipass = 0u; ipass < 2u; ++ipass) {
         float wa00 = 0.0f, wa01 = 0.0f, wa02 = 0.0f, wa11 = 0.0f, wa12 = 0.0f, wa22 = 0.0f;
         float wb0 = 0.0f, wb1 = 0.0f, wb2 = 0.0f;
         float ba00 = 0.0f, ba01 = 0.0f, ba02 = 0.0f, ba11 = 0.0f, ba12 = 0.0f, ba22 = 0.0f;
         float bb0 = 0.0f, bb1 = 0.0f, bb2 = 0.0f;
 
-        if (lid < total_cells) {
-          uint gy = lid / tw;
-          uint gx = lid - gy * tw;
-          uint8_t cv = s_grid[lid];
-          bool is_outer_ring = (gx == 0u || gx + 1u == tw || gy == 0u || gy + 1u == tw);
-          uint same_n = 0u;
-          if (gx > 0u && s_grid[lid - 1u] == cv) same_n++;
-          if (gx + 1u < tw && s_grid[lid + 1u] == cv) same_n++;
-          if (gy > 0u && s_grid[lid - tw] == cv) same_n++;
-          if (gy + 1u < tw && s_grid[lid + tw] == cv) same_n++;
-          float w = (is_outer_ring && !rev) ? 0.35f : (1.2f + 1.5f * float(same_n));
-
-          float tu = -1.0f + 2.0f * (float(int(gx) - bs) + 0.5f) * inv_wb;
-          float tv = -1.0f + 2.0f * (float(int(gy) - bs) + 0.5f) * inv_wb;
-          float2 pu = s6b_project_tg(s_H_cur, tu, tv);
-          float2 pd = use_dist ? s6b_distort(params, pu) : pu;
-          float val = s6b_sample_bilinear(
-              full_gray, params.full_width, params.full_height, params.full_stride, pd.x, pd.y);
-          if (val >= 0.0f) {
-            if (ipass > 0u) {
-              float pred = (cv != 0u)
-                  ? (s_white_C[0] * tu + s_white_C[1] * tv + s_white_C[2])
-                  : (s_black_C[0] * tu + s_black_C[1] * tv + s_black_C[2]);
-              w *= s6b_huber_weight(val - pred, 14.0f);
-            }
-            if (cv != 0u) {
-              wa00 = w * tu * tu; wa01 = w * tu * tv; wa02 = w * tu;
-              wa11 = w * tv * tv; wa12 = w * tv;      wa22 = w;
-              wb0  = w * tu * val; wb1 = w * tv * val; wb2 = w * val;
-            } else {
-              ba00 = w * tu * tu; ba01 = w * tu * tv; ba02 = w * tu;
-              ba11 = w * tv * tv; ba12 = w * tv;      ba22 = w;
-              bb0  = w * tu * val; bb1 = w * tv * val; bb2 = w * val;
-            }
+        if (lid < total_cells && cell_val >= 0.0f) {
+          float w = cell_w0;
+          if (ipass > 0u) {
+            float pred = (cell_cv != 0u)
+                ? (s_white_C[0] * cell_tu + s_white_C[1] * cell_tv + s_white_C[2])
+                : (s_black_C[0] * cell_tu + s_black_C[1] * cell_tv + s_black_C[2]);
+            w *= s6b_huber_weight(cell_val - pred, 14.0f);
+          }
+          if (cell_cv != 0u) {
+            wa00 = w * cell_tu * cell_tu; wa01 = w * cell_tu * cell_tv; wa02 = w * cell_tu;
+            wa11 = w * cell_tv * cell_tv; wa12 = w * cell_tv;           wa22 = w;
+            wb0  = w * cell_tu * cell_val; wb1 = w * cell_tv * cell_val; wb2 = w * cell_val;
+          } else {
+            ba00 = w * cell_tu * cell_tu; ba01 = w * cell_tu * cell_tv; ba02 = w * cell_tu;
+            ba11 = w * cell_tv * cell_tv; ba12 = w * cell_tv;           ba22 = w;
+            bb0  = w * cell_tu * cell_val; bb1 = w * cell_tv * cell_val; bb2 = w * cell_val;
           }
         }
 
@@ -949,7 +1129,10 @@ kernel void photometric_refine_detections(
         if (s_ok == 0u) return;
       }
 
-      // Estimate pixel-space PSF width sigma_px & initial misalignment (<= 2 samples/thread).
+      // Estimate pixel-space PSF width sigma_px & initial misalignment (<= 2 samples/thread),
+      // and cache (A, n_d, L_px, v0, g_n) so fine LM evaluation at this iter reuses them!
+      c_v0_0 = -1.0f; c_v0_1 = -1.0f;
+      c_Lpx0 = 0.0f;  c_Lpx1 = 0.0f;
       float l_spx_sum = 0.0f, l_spx_cnt = 0.0f;
       float l_mis_sum = 0.0f, l_mis_cnt = 0.0f;
       for (uint slot = 0u; slot < 2u; ++slot) {
@@ -966,7 +1149,7 @@ kernel void photometric_refine_detections(
         float2 v_cell = float2(A.x * sp.nu + A.y * sp.nv,
                                A.z * sp.nu + A.w * sp.nv) * cell_uv_step;
         float L_px = length(v_cell);
-        if (L_px < 0.75f || !isfinite(L_px)) continue;
+        if (L_px < 0.6f || !isfinite(L_px)) continue;
         float2 n_d = v_cell / L_px;
         float h = clamp(0.16f * L_px, 0.40f, 0.65f);
         float v0 = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
@@ -976,15 +1159,22 @@ kernel void photometric_refine_detections(
         float vm = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
                                        pd.x - h * n_d.x, pd.y - h * n_d.y);
         if (v0 < 0.0f || vp < 0.0f || vm < 0.0f) continue;
-        float r0 = (v0 - 0.5f * (iw + ib)) / contrast;
-        l_mis_sum += s6b_huber_rho(r0, 0.20f);
-        l_mis_cnt += 1.0f;
         float g_n = (vp - vm) / (2.0f * h);
-        if (fabs(r0) < 0.25f && g_n > 0.05f * contrast / max(L_px, 2.0f)) {
-          float s_px = g_n / contrast;
-          if (s_px > 0.05f && s_px < 2.0f) {
-            l_spx_sum += s_px;
-            l_spx_cnt += 1.0f;
+        if (slot == 0u) {
+          c_A0 = A; c_nd0 = n_d; c_Lpx0 = L_px; c_v0_0 = v0; c_g0 = g_n;
+        } else {
+          c_A1 = A; c_nd1 = n_d; c_Lpx1 = L_px; c_v0_1 = v0; c_g1 = g_n;
+        }
+        if (L_px >= 0.75f) {
+          float r0 = (v0 - 0.5f * (iw + ib)) / contrast;
+          l_mis_sum += s6b_huber_rho(r0, 0.20f);
+          l_mis_cnt += 1.0f;
+          if (fabs(r0) < 0.25f && g_n > 0.05f * contrast / max(L_px, 2.0f)) {
+            float s_px = g_n / contrast;
+            if (s_px > 0.05f && s_px < 2.0f) {
+              l_spx_sum += s_px;
+              l_spx_cnt += 1.0f;
+            }
           }
         }
       }
@@ -1022,6 +1212,7 @@ kernel void photometric_refine_detections(
     if (s_stop_early != 0u) break;
 
     const bool is_coarse = (s_use_coarse != 0u) && (iter < 2u);
+    const bool reuse_illum_samples = do_illum_fit && !is_coarse;
     const float coarse_step_cap = (iter == 0u) ? 2.50f : 1.00f;
     const float coarse_cell_frac = (iter == 0u) ? 0.28f : 0.16f;
     const float delta_rob = is_coarse ? ((iter == 0u) ? 0.28f : 0.22f) : 0.14f;
@@ -1041,38 +1232,51 @@ kernel void photometric_refine_detections(
       float contrast = iw - ib;
       if (contrast < 12.0f) continue;
 
-      float4 Jproj, Jdist;
-      float2 pu = s6b_project_with_jac_tg(s_H_cur, sp.u, sp.v, Jproj);
-      float2 pd = s6b_distort_with_jacobian(params, pu, Jdist);
-      float4 A = s6b_mul2x2(Jdist, Jproj);
-      float2 v_cell = float2(A.x * sp.nu + A.y * sp.nv,
-                             A.z * sp.nu + A.w * sp.nv) * cell_uv_step;
-      float L_px = length(v_cell);
-      if (L_px < 0.6f || !isfinite(L_px)) continue;
-      float2 n_d = v_cell / L_px;
-
+      float4 A;
+      float2 n_d;
+      float L_px = 0.0f;
       float val_obs = -1.0f;
       float g_img = 0.0f;
       float sigma_filter_px = 0.0f;
-      if (is_coarse) {
-        float st = min(coarse_step_cap, coarse_cell_frac * L_px);
-        if (s6b_coarse_5tap(params, full_gray, pd, n_d, st, val_obs, g_img)) {
-          sigma_filter_px = st;
-        }
+
+      if (reuse_illum_samples) {
+        A = (slot == 0u) ? c_A0 : c_A1;
+        n_d = (slot == 0u) ? c_nd0 : c_nd1;
+        L_px = (slot == 0u) ? c_Lpx0 : c_Lpx1;
+        val_obs = (slot == 0u) ? c_v0_0 : c_v0_1;
+        g_img = (slot == 0u) ? c_g0 : c_g1;
       } else {
-        float h = clamp(0.16f * L_px, 0.40f, 0.65f);
-        float v_0 = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
-                                        pd.x, pd.y);
-        float v_p = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
-                                        pd.x + h * n_d.x, pd.y + h * n_d.y);
-        float v_m = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
-                                        pd.x - h * n_d.x, pd.y - h * n_d.y);
-        if (v_0 >= 0.0f && v_p >= 0.0f && v_m >= 0.0f) {
-          val_obs = v_0;
-          g_img = (v_p - v_m) / (2.0f * h);
+        float4 Jproj, Jdist;
+        float2 pu = s6b_project_with_jac_tg(s_H_cur, sp.u, sp.v, Jproj);
+        float2 pd = s6b_distort_with_jacobian(params, pu, Jdist);
+        A = s6b_mul2x2(Jdist, Jproj);
+        float2 v_cell = float2(A.x * sp.nu + A.y * sp.nv,
+                               A.z * sp.nu + A.w * sp.nv) * cell_uv_step;
+        L_px = length(v_cell);
+        if (slot == 0u) c_Lpx0 = L_px; else c_Lpx1 = L_px;
+        if (L_px < 0.6f || !isfinite(L_px)) continue;
+        n_d = v_cell / L_px;
+
+        if (is_coarse) {
+          float st = min(coarse_step_cap, coarse_cell_frac * L_px);
+          if (s6b_coarse_5tap(params, full_gray, pd, n_d, st, val_obs, g_img)) {
+            sigma_filter_px = st;
+          }
+        } else {
+          float h = clamp(0.16f * L_px, 0.40f, 0.65f);
+          float v_0 = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
+                                          pd.x, pd.y);
+          float v_p = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
+                                          pd.x + h * n_d.x, pd.y + h * n_d.y);
+          float v_m = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
+                                          pd.x - h * n_d.x, pd.y - h * n_d.y);
+          if (v_0 >= 0.0f && v_p >= 0.0f && v_m >= 0.0f) {
+            val_obs = v_0;
+            g_img = (v_p - v_m) / (2.0f * h);
+          }
         }
       }
-      if (val_obs < 0.0f) continue;
+      if (val_obs < 0.0f || L_px < 0.6f) continue;
 
       float phi_bleed = 0.0f;
       if (!is_coarse && sp.asym != 0.0f) {
@@ -1081,11 +1285,20 @@ kernel void photometric_refine_detections(
       }
       float target = ib + contrast * (0.5f + sp.asym * phi_bleed);
       float r = (val_obs - target) / contrast;
+      if (!isfinite(r)) continue;
+
+      // Accumulate objective cost consistently across all valid samples (matching trial & Step 3).
+      float rv = is_coarse ? s6b_huber_rho(r, delta_rob) : s6b_cauchy_rho(r, delta_rob);
+      if (slot == 0u) {
+        rho0_v = rv; ok0_v = 1.0f;
+      } else {
+        rho1_v = rv; ok1_v = 1.0f;
+      }
+
       float sig_eff = sqrt(sigma_px * sigma_px + sigma_filter_px * sigma_filter_px);
       float g_tmpl_norm = 0.39894228f / sig_eff;
       float g_img_norm = max(g_img / contrast, 0.0f);
-
-      if (!isfinite(r) || (fabs(r) < 0.20f && g_img_norm < 0.08f * g_tmpl_norm)) continue;
+      if (fabs(r) < 0.20f && g_img_norm < 0.08f * g_tmpl_norm) continue;
 
       float g_esm = 0.5f * (g_img_norm + g_tmpl_norm);
       float gx_d = g_esm * n_d.x;
@@ -1097,11 +1310,15 @@ kernel void photometric_refine_detections(
       float4 jl = float4(gu * sp.u, gu * sp.v, gu, gv * sp.u);
       float4 jh = float4(gv * sp.v, gv, -gdot * sp.u, -gdot * sp.v);
       float wv = is_coarse ? s6b_huber_weight(r, delta_rob) : s6b_cauchy_weight(r, delta_rob);
-      float rv = is_coarse ? s6b_huber_rho(r, delta_rob) : s6b_cauchy_rho(r, delta_rob);
+      // When white is saturated in lifted-black overexposed frames, downweight outer
+      // border edges (which clip asymmetrically inward) so symmetric interior edges govern scale.
+      if (iw >= 250.0f && ib >= 35.0f && (fabs(sp.u) > 0.99f || fabs(sp.v) > 0.99f)) {
+        wv *= 0.25f;
+      }
       if (slot == 0u) {
-        j0_lo = jl; j0_hi = jh; r0_v = r; w0_v = wv; rho0_v = rv; ok0_v = 1.0f;
+        j0_lo = jl; j0_hi = jh; r0_v = r; w0_v = wv;
       } else {
-        j1_lo = jl; j1_hi = jh; r1_v = r; w1_v = wv; rho1_v = rv; ok1_v = 1.0f;
+        j1_lo = jl; j1_hi = jh; r1_v = r; w1_v = wv;
       }
     }
 
@@ -1205,6 +1422,10 @@ kernel void photometric_refine_detections(
         s_stop_early = 1u;
       } else {
         s_cur_cost = tot_cost / tot_cnt;
+        if (iter == 0u && !is_coarse) {
+          s_init_fine_cost = s_cur_cost;
+          s_init_fine_cnt = tot_cnt;
+        }
         if (!is_coarse) {
           s_fim_stats[0] = s_stat_red[0][2] + s_stat_red[1][2] + s_stat_red[2][2] + s_stat_red[3][2];
           s_fim_stats[1] = s_stat_red[0][3] + s_stat_red[1][3] + s_stat_red[2][3] + s_stat_red[3][3];
@@ -1216,50 +1437,74 @@ kernel void photometric_refine_detections(
     if (s_stop_early != 0u) break;
 
     for (uint trial = 0u; trial < 2u; ++trial) {
-      if (lid == 0u) {
-        s_cand_valid = 0u;
-        uint kidx = 0u;
-        for (uint a = 0u; a < 8u; ++a) {
-          for (uint b = a; b < 8u; ++b) {
-            float v = s_A_mat[kidx++];
-            s_A8[a * 8u + b] = v;
-            s_A8[b * 8u + a] = v;
-          }
-        }
-        float lam = s_lambda;
-        for (uint d = 0u; d < 8u; ++d) {
-          float diag = s_A8[d * 8u + d];
-          s_A8[d * 8u + d] = diag + lam * max(diag, 1e-3f) + 1e-5f;
-        }
-        float4 dm0 = float4(0.0f), dm1 = float4(0.0f);
-        if (s6b_cholesky_8x8_tg(s_A8, s_L8)) {
-          float4 rhs0 = float4(-s_b_vec[0], -s_b_vec[1], -s_b_vec[2], -s_b_vec[3]);
-          float4 rhs1 = float4(-s_b_vec[4], -s_b_vec[5], -s_b_vec[6], -s_b_vec[7]);
-          s6b_cholesky_solve_8x8_reg(s_L8, rhs0, rhs1, dm0, dm1);
+      // 8-lane SIMD-register Cholesky factorization + solve + parallel 4-lane corner check!
+      if (simd_gid == 0u) {
+        if (simd_lane == 0u) s_cand_valid = 0u;
+        const float lam = s_lambda;
+        const uint row = min(simd_lane, 7u);
+        float r0 = s_A_mat[s6b_sym_idx(row, 0u)];
+        float r1 = s_A_mat[s6b_sym_idx(row, 1u)];
+        float r2 = s_A_mat[s6b_sym_idx(row, 2u)];
+        float r3 = s_A_mat[s6b_sym_idx(row, 3u)];
+        float r4 = s_A_mat[s6b_sym_idx(row, 4u)];
+        float r5 = s_A_mat[s6b_sym_idx(row, 5u)];
+        float r6 = s_A_mat[s6b_sym_idx(row, 6u)];
+        float r7 = s_A_mat[s6b_sym_idx(row, 7u)];
+        if (row == 0u) r0 += lam * max(r0, 1e-3f) + 1e-5f;
+        if (row == 1u) r1 += lam * max(r1, 1e-3f) + 1e-5f;
+        if (row == 2u) r2 += lam * max(r2, 1e-3f) + 1e-5f;
+        if (row == 3u) r3 += lam * max(r3, 1e-3f) + 1e-5f;
+        if (row == 4u) r4 += lam * max(r4, 1e-3f) + 1e-5f;
+        if (row == 5u) r5 += lam * max(r5, 1e-3f) + 1e-5f;
+        if (row == 6u) r6 += lam * max(r6, 1e-3f) + 1e-5f;
+        if (row == 7u) r7 += lam * max(r7, 1e-3f) + 1e-5f;
+
+        float l0, l1, l2, l3, l4, l5, l6, l7;
+        bool chol_ok = s6b_cholesky_8x8_simd(
+            simd_lane, r0, r1, r2, r3, r4, r5, r6, r7,
+            l0, l1, l2, l3, l4, l5, l6, l7);
+        if (chol_ok) {
+          float rhs_i = (simd_lane < 8u) ? -s_b_vec[simd_lane] : 0.0f;
+          float4 dm0, dm1;
+          s6b_cholesky_solve_8x8_simd(simd_lane, l0, l1, l2, l3, l4, l5, l6, l7, rhs_i, dm0, dm1);
           float max_dm = max(max(max(fabs(dm0.x), fabs(dm0.y)), max(fabs(dm0.z), fabs(dm0.w))),
                              max(max(fabs(dm1.x), fabs(dm1.y)), max(fabs(dm1.z), fabs(dm1.w))));
-          if (isfinite(max_dm) && max_dm <= 0.35f && s6b_compose_homography_tg(s_H_cur, dm0, dm1, s_H_cand)) {
-            float2 c0 = use_dist ? s6b_distort(params, s6b_project_tg(s_H_cand, -1.0f,  1.0f))
-                                 : s6b_project_tg(s_H_cand, -1.0f,  1.0f);
-            float2 c1 = use_dist ? s6b_distort(params, s6b_project_tg(s_H_cand,  1.0f,  1.0f))
-                                 : s6b_project_tg(s_H_cand,  1.0f,  1.0f);
-            float2 c2 = use_dist ? s6b_distort(params, s6b_project_tg(s_H_cand,  1.0f, -1.0f))
-                                 : s6b_project_tg(s_H_cand,  1.0f, -1.0f);
-            float2 c3 = use_dist ? s6b_distort(params, s6b_project_tg(s_H_cand, -1.0f, -1.0f))
-                                 : s6b_project_tg(s_H_cand, -1.0f, -1.0f);
-            if (s6b_check_quad_valid(c0, c1, c2, c3, s_init_d, s_winding_sign, s_max_shift_sq,
+          float4 h0, h1;
+          if (isfinite(max_dm) && max_dm <= 0.35f &&
+              s6b_compose_homography_reg(s_H_cur, dm0, dm1, h0, h1)) {
+            const float cu[4] = {-1.0f,  1.0f,  1.0f, -1.0f};
+            const float cv[4] = { 1.0f,  1.0f, -1.0f, -1.0f};
+            uint ck_idx = min(simd_lane, 3u);
+            float2 pu_k = s6b_project_reg(h0, h1, cu[ck_idx], cv[ck_idx]);
+            float2 cd_k = use_dist ? s6b_distort(params, pu_k) : pu_k;
+            float2 c0 = float2(simd_shuffle(cd_k.x, 0u), simd_shuffle(cd_k.y, 0u));
+            float2 c1 = float2(simd_shuffle(cd_k.x, 1u), simd_shuffle(cd_k.y, 1u));
+            float2 c2 = float2(simd_shuffle(cd_k.x, 2u), simd_shuffle(cd_k.y, 2u));
+            float2 c3 = float2(simd_shuffle(cd_k.x, 3u), simd_shuffle(cd_k.y, 3u));
+            if (simd_lane == 0u &&
+                s6b_check_quad_valid(c0, c1, c2, c3, s_init_d, s_winding_sign, s_max_shift_sq,
                                      params.full_width, params.full_height)) {
-              s_cand_valid = 1u;
-              if (!is_coarse && max_dm < 1e-4f) s_cand_valid = 3u; // tiny converged step
+              s_H_cand[0] = h0.x; s_H_cand[1] = h0.y; s_H_cand[2] = h0.z; s_H_cand[3] = h0.w;
+              s_H_cand[4] = h1.x; s_H_cand[5] = h1.y; s_H_cand[6] = h1.z; s_H_cand[7] = h1.w;
+              s_H_cand[8] = 1.0f;
+              s_cand_d[0] = c0; s_cand_d[1] = c1; s_cand_d[2] = c2; s_cand_d[3] = c3;
+              float2 d0 = c0 - s_cur_d[0], d1 = c1 - s_cur_d[1];
+              float2 d2 = c2 - s_cur_d[2], d3 = c3 - s_cur_d[3];
+              float max_step_sq = max(max(dot(d0, d0), dot(d1, d1)), max(dot(d2, d2), dot(d3, d3)));
+              s_cand_valid = (!is_coarse && max_step_sq < 2.5e-5f) ? 3u : 1u; // < 0.005 px
             }
           }
         }
-        if (s_cand_valid == 0u) s_lambda = min(s_lambda * 8.0f, 1e2f);
+        if (simd_lane == 0u && s_cand_valid == 0u) s_lambda = min(s_lambda * 8.0f, 1e2f);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (s_cand_valid == 0u) continue;
+      const uint cand_ok = s_cand_valid;
+      if (cand_ok == 0u) {
+        if (trial == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        continue;
+      }
 
-      // Fast <= 2-sample/thread trial cost check.
+      // Fast <= 2-sample/thread trial cost check using consistent per-sample L_px.
       float t_cost = 0.0f, t_cnt = 0.0f;
       for (uint slot = 0u; slot < 2u; ++slot) {
         if ((slot == 0u && !has_s0) || (slot == 1u && !has_s1)) continue;
@@ -1286,12 +1531,14 @@ kernel void photometric_refine_detections(
             s6b_coarse_5tap(params, full_gray, pd, n_d, st, val_obs, dummy_g);
           }
         } else {
+          float L_px = (slot == 0u) ? c_Lpx0 : c_Lpx1;
+          if (L_px < 0.6f) continue;
           float2 pu = s6b_project_tg(s_H_cand, sp.u, sp.v);
           float2 pd = use_dist ? s6b_distort(params, pu) : pu;
           val_obs = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
                                         pd.x, pd.y);
           if (sp.asym != 0.0f) {
-            float inv_sig_cell = s_avg_cell_px / max(sigma_px, 0.45f);
+            float inv_sig_cell = L_px / max(sigma_px, 0.45f);
             if (inv_sig_cell < 5.5f) phi_bleed = s6b_phi_neg(inv_sig_cell);
           }
         }
@@ -1318,6 +1565,7 @@ kernel void photometric_refine_detections(
         if (tn >= 12.0f && (tc / tn) <= s_cur_cost * 1.0005f) {
           bool converged = (s_cand_valid == 3u);
           for (uint k = 0u; k < 9u; ++k) s_H_cur[k] = s_H_cand[k];
+          for (uint k = 0u; k < 4u; ++k) s_cur_d[k] = s_cand_d[k];
           s_cur_cost = tc / tn;
           s_lambda = max(s_lambda * 0.30f, 1e-5f);
           s_cand_valid = 2u;
@@ -1329,113 +1577,155 @@ kernel void photometric_refine_detections(
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (s_cand_valid == 2u) break;
+      const uint trial_res = s_cand_valid;
+      if (trial_res == 2u) break;
+      if (trial == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 
   if (s_did_accept == 0u) return;
 
   // -------------------------------------------------------------------------
-  // Step 3: Apples-to-apples acceptance check (2 fetches/thread) + Parallel
-  //         8-lane Fisher Information inversion & 4-lane corner_cov export!
+  // Step 3: Acceptance check (0 fetches when !s_use_coarse!) + Parallel 4-lane
+  //         corner commit + 8-lane SIMD Cholesky & Fisher covariance export!
   // -------------------------------------------------------------------------
-  const float fine_c = 0.14f;
-  const float sigma_px = s_sigma_px;
-  float fin_cost = 0.0f, fin_cnt = 0.0f;
-  float init_cost = 0.0f, init_cnt = 0.0f;
-
-  for (uint slot = 0u; slot < 2u; ++slot) {
-    if ((slot == 0u && !has_s0) || (slot == 1u && !has_s1)) continue;
-    S6bSample sp = (slot == 0u) ? sp0 : sp1;
-    float iw = s_white_C[0] * sp.u + s_white_C[1] * sp.v + s_white_C[2];
-    float ib = s_black_C[0] * sp.u + s_black_C[1] * sp.v + s_black_C[2];
-    float contrast = iw - ib;
-    if (contrast < 12.0f) continue;
-    float phi_bleed = 0.0f;
-    if (sp.asym != 0.0f) {
-      float inv_sig_cell = s_avg_cell_px / max(sigma_px, 0.45f);
-      if (inv_sig_cell < 5.5f) phi_bleed = s6b_phi_neg(inv_sig_cell);
+  if (s_use_coarse == 0u) {
+    // Illumination model & sigma_px were fixed at iter 0, so s_init_fine_cost and
+    // s_cur_cost are exact apples-to-apples Cauchy costs — skip 512 redundant fetches!
+    if (lid == 0u) {
+      s_commit_ok = (s_init_fine_cnt >= 12.0f &&
+                     s_cur_cost <= s_init_fine_cost * 0.995f) ? 1u : 0u;
     }
-    float target = ib + contrast * (0.5f + sp.asym * phi_bleed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    const float fine_c = 0.14f;
+    const float sigma_px = s_sigma_px;
+    float fin_cost = 0.0f, fin_cnt = 0.0f;
+    float init_cost = 0.0f, init_cnt = 0.0f;
 
-    float2 pu0 = s6b_project_tg(s_H_init, sp.u, sp.v);
-    float2 pd0 = use_dist ? s6b_distort(params, pu0) : pu0;
-    float v0 = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
-                                   pd0.x, pd0.y);
-    if (v0 >= 0.0f) {
-      float r0 = (v0 - target) / contrast;
-      if (isfinite(r0)) { init_cost += s6b_cauchy_rho(r0, fine_c); init_cnt += 1.0f; }
+    for (uint slot = 0u; slot < 2u; ++slot) {
+      if ((slot == 0u && !has_s0) || (slot == 1u && !has_s1)) continue;
+      S6bSample sp = (slot == 0u) ? sp0 : sp1;
+      float iw = s_white_C[0] * sp.u + s_white_C[1] * sp.v + s_white_C[2];
+      float ib = s_black_C[0] * sp.u + s_black_C[1] * sp.v + s_black_C[2];
+      float contrast = iw - ib;
+      if (contrast < 12.0f) continue;
+
+      float L_px = (slot == 0u) ? c_Lpx0 : c_Lpx1;
+      float phi_bleed = 0.0f;
+      if (sp.asym != 0.0f && L_px >= 0.6f) {
+        float inv_sig_cell = L_px / max(sigma_px, 0.45f);
+        if (inv_sig_cell < 5.5f) phi_bleed = s6b_phi_neg(inv_sig_cell);
+      }
+      float target = ib + contrast * (0.5f + sp.asym * phi_bleed);
+
+      float2 pu0 = s6b_project_tg(s_H_init, sp.u, sp.v);
+      float2 pd0 = use_dist ? s6b_distort(params, pu0) : pu0;
+      float v0 = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
+                                     pd0.x, pd0.y);
+      if (v0 >= 0.0f) {
+        float r0 = (v0 - target) / contrast;
+        if (isfinite(r0)) { init_cost += s6b_cauchy_rho(r0, fine_c); init_cnt += 1.0f; }
+      }
+
+      float2 pu1 = s6b_project_tg(s_H_cur, sp.u, sp.v);
+      float2 pd1 = use_dist ? s6b_distort(params, pu1) : pu1;
+      float v1 = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
+                                     pd1.x, pd1.y);
+      if (v1 >= 0.0f) {
+        float r1 = (v1 - target) / contrast;
+        if (isfinite(r1)) { fin_cost += s6b_cauchy_rho(r1, fine_c); fin_cnt += 1.0f; }
+      }
     }
 
-    float2 pu1 = s6b_project_tg(s_H_cur, sp.u, sp.v);
-    float2 pd1 = use_dist ? s6b_distort(params, pu1) : pu1;
-    float v1 = s6b_sample_bilinear(full_gray, params.full_width, params.full_height, params.full_stride,
-                                   pd1.x, pd1.y);
-    if (v1 >= 0.0f) {
-      float r1 = (v1 - target) / contrast;
-      if (isfinite(r1)) { fin_cost += s6b_cauchy_rho(r1, fine_c); fin_cnt += 1.0f; }
+    fin_cost  = simd_sum(fin_cost);
+    fin_cnt   = simd_sum(fin_cnt);
+    init_cost = simd_sum(init_cost);
+    init_cnt  = simd_sum(init_cnt);
+    if (simd_lane == 0u) {
+      s_stat_red[simd_gid][0] = fin_cost;
+      s_stat_red[simd_gid][1] = fin_cnt;
+      s_stat_red[simd_gid][2] = init_cost;
+      s_stat_red[simd_gid][3] = init_cnt;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid == 0u) {
+      float f_cost = s_stat_red[0][0] + s_stat_red[1][0] + s_stat_red[2][0] + s_stat_red[3][0];
+      float f_cnt  = s_stat_red[0][1] + s_stat_red[1][1] + s_stat_red[2][1] + s_stat_red[3][1];
+      float i_cost = s_stat_red[0][2] + s_stat_red[1][2] + s_stat_red[2][2] + s_stat_red[3][2];
+      float i_cnt  = s_stat_red[0][3] + s_stat_red[1][3] + s_stat_red[2][3] + s_stat_red[3][3];
+      s_commit_ok = (f_cnt >= 12.0f && i_cnt >= 12.0f &&
+                     (f_cost / f_cnt) <= (i_cost / i_cnt) * 0.995f) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  if (s_commit_ok == 0u) return;
 
-  fin_cost  = simd_sum(fin_cost);
-  fin_cnt   = simd_sum(fin_cnt);
-  init_cost = simd_sum(init_cost);
-  init_cnt  = simd_sum(init_cnt);
-  if (simd_lane == 0u) {
-    s_stat_red[simd_gid][0] = fin_cost;
-    s_stat_red[simd_gid][1] = fin_cnt;
-    s_stat_red[simd_gid][2] = init_cost;
-    s_stat_red[simd_gid][3] = init_cnt;
+  // Parallel 4-lane final corner projection + distortion Jacobians.
+  if (lid < 4u) {
+    const float cu[4] = {-1.0f,  1.0f,  1.0f, -1.0f};
+    const float cv[4] = { 1.0f,  1.0f, -1.0f, -1.0f};
+    float4 Jproj, Jdist;
+    float2 pu = s6b_project_with_jac_tg(s_H_cur, cu[lid], cv[lid], Jproj);
+    s_cand_d[lid] = s6b_distort_with_jacobian(params, pu, Jdist);
+    s_J_corner_A[lid] = s6b_mul2x2(Jdist, Jproj);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (lid == 0u) {
     s_commit_ok = 0u;
-    float f_cost = s_stat_red[0][0] + s_stat_red[1][0] + s_stat_red[2][0] + s_stat_red[3][0];
-    float f_cnt  = s_stat_red[0][1] + s_stat_red[1][1] + s_stat_red[2][1] + s_stat_red[3][1];
-    float i_cost = s_stat_red[0][2] + s_stat_red[1][2] + s_stat_red[2][2] + s_stat_red[3][2];
-    float i_cnt  = s_stat_red[0][3] + s_stat_red[1][3] + s_stat_red[2][3] + s_stat_red[3][3];
-    if (f_cnt >= 12.0f && i_cnt >= 12.0f && (f_cost / f_cnt) <= (i_cost / i_cnt) * 0.995f) {
-      const float cu[4] = {-1.0f,  1.0f,  1.0f, -1.0f};
-      const float cv[4] = { 1.0f,  1.0f, -1.0f, -1.0f};
-      float2 new_d[4];
-      for (uint k = 0u; k < 4u; ++k) {
-        float4 Jproj, Jdist;
-        float2 pu = s6b_project_with_jac_tg(s_H_cur, cu[k], cv[k], Jproj);
-        new_d[k] = s6b_distort_with_jacobian(params, pu, Jdist);
-        s_J_corner_A[k] = s6b_mul2x2(Jdist, Jproj);
-      }
-      if (s6b_check_quad_valid(new_d[0], new_d[1], new_d[2], new_d[3], s_init_d,
-                               s_winding_sign, s_max_shift_sq, params.full_width, params.full_height) &&
-          s6b_compute_homography_tg(new_d[3], new_d[2], new_d[1], new_d[0], s_H_cand)) {
-        float2 new_center = use_dist ? s6b_distort(params, s6b_project_tg(s_H_cur, 0.0f, 0.0f))
-                                     : float2(s_H_cand[2], s_H_cand[5]);
-        if (isfinite(new_center.x) && isfinite(new_center.y)) {
-          device GpuTagDetection& det = detections[tg_id];
-          det.center[0] = new_center.x;
-          det.center[1] = new_center.y;
-          for (uint k = 0u; k < 4u; ++k) {
-            det.corners[2u * k + 0u] = new_d[k].x;
-            det.corners[2u * k + 1u] = new_d[k].y;
-          }
-          for (uint k = 0u; k < 9u; ++k) det.homography[k] = s_H_cand[k];
-
-          // Factorize undamped Fisher matrix s_A_mat for parallel 8-lane inversion!
-          uint kidx = 0u;
-          for (uint a = 0u; a < 8u; ++a) {
-            for (uint b = a; b < 8u; ++b) {
-              float v = s_A_mat[kidx++];
-              s_A8[a * 8u + b] = v;
-              s_A8[b * 8u + a] = v;
-            }
-          }
-          for (uint d = 0u; d < 8u; ++d) s_A8[d * 8u + d] += 1e-6f;
-          if (s6b_cholesky_8x8_tg(s_A8, s_L8)) {
-            s_commit_ok = 1u;
-          }
+    if (s6b_check_quad_valid(s_cand_d[0], s_cand_d[1], s_cand_d[2], s_cand_d[3], s_init_d,
+                             s_winding_sign, s_max_shift_sq, params.full_width, params.full_height) &&
+        s6b_compute_homography_tg(s_cand_d[3], s_cand_d[2], s_cand_d[1], s_cand_d[0], s_H_cand)) {
+      float2 new_center = use_dist ? s6b_distort(params, s6b_project_tg(s_H_cur, 0.0f, 0.0f))
+                                   : float2(s_H_cand[2], s_H_cand[5]);
+      if (isfinite(new_center.x) && isfinite(new_center.y)) {
+        device GpuTagDetection& det = detections[tg_id];
+        det.center[0] = new_center.x;
+        det.center[1] = new_center.y;
+        for (uint k = 0u; k < 4u; ++k) {
+          det.corners[2u * k + 0u] = s_cand_d[k].x;
+          det.corners[2u * k + 1u] = s_cand_d[k].y;
         }
+        for (uint k = 0u; k < 9u; ++k) det.homography[k] = s_H_cand[k];
+        s_commit_ok = 1u;
       }
     }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (s_commit_ok == 0u) return;
+
+  // 8-lane SIMD-register Cholesky factorization of undamped Fisher matrix s_A_mat!
+  if (simd_gid == 0u) {
+    const uint row = min(simd_lane, 7u);
+    float r0 = s_A_mat[s6b_sym_idx(row, 0u)];
+    float r1 = s_A_mat[s6b_sym_idx(row, 1u)];
+    float r2 = s_A_mat[s6b_sym_idx(row, 2u)];
+    float r3 = s_A_mat[s6b_sym_idx(row, 3u)];
+    float r4 = s_A_mat[s6b_sym_idx(row, 4u)];
+    float r5 = s_A_mat[s6b_sym_idx(row, 5u)];
+    float r6 = s_A_mat[s6b_sym_idx(row, 6u)];
+    float r7 = s_A_mat[s6b_sym_idx(row, 7u)];
+    if (row == 0u) r0 += 1e-6f;
+    if (row == 1u) r1 += 1e-6f;
+    if (row == 2u) r2 += 1e-6f;
+    if (row == 3u) r3 += 1e-6f;
+    if (row == 4u) r4 += 1e-6f;
+    if (row == 5u) r5 += 1e-6f;
+    if (row == 6u) r6 += 1e-6f;
+    if (row == 7u) r7 += 1e-6f;
+
+    float l0, l1, l2, l3, l4, l5, l6, l7;
+    bool chol_ok = s6b_cholesky_8x8_simd(
+        simd_lane, r0, r1, r2, r3, r4, r5, r6, r7,
+        l0, l1, l2, l3, l4, l5, l6, l7);
+    if (chol_ok && simd_lane < 8u) {
+      uint base = simd_lane * 8u;
+      s_L8[base + 0u] = l0; s_L8[base + 1u] = l1; s_L8[base + 2u] = l2; s_L8[base + 3u] = l3;
+      s_L8[base + 4u] = l4; s_L8[base + 5u] = l5; s_L8[base + 6u] = l6; s_L8[base + 7u] = l7;
+    }
+    if (simd_lane == 0u) s_commit_ok = chol_ok ? 1u : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (s_commit_ok == 0u) return;

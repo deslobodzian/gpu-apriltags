@@ -89,27 +89,6 @@ static inline void s2_global_union(device atomic_uint* parent, uint32_t a, uint3
     }
 }
 
-// Masked threshold load: returns 127 (uncertain/inactive) if out-of-bounds or if the
-// pixel belongs to a tile that was inactive in Stage 0 (eliminates full-frame blit clear).
-static inline uint8_t s2_load_thresh_masked(
-    device const uint8_t* thresh_img,
-    device const uint8_t* tile_mask,
-    int gx,
-    int gy,
-    int W,
-    int H,
-    uint32_t tiles_x) {
-    if (gx < 0 || gy < 0 || gx >= W || gy >= H) {
-        return 127u;
-    }
-    const uint32_t tx = uint32_t(gx) >> 4u;
-    const uint32_t ty = uint32_t(gy) >> 4u;
-    if (tile_mask[ty * tiles_x + tx] == 0u) {
-        return 127u;
-    }
-    return thresh_img[uint32_t(gy) * uint32_t(W) + uint32_t(gx)];
-}
-
 // =============================================================================
 // 1+2a (Fused). threshold_and_ccl_tile_local_uf
 // Dispatch: Indirect (indirect_args, offset 0 = active_tiles_tg), TG = (16, 16, 1)
@@ -154,35 +133,53 @@ kernel void threshold_and_ccl_tile_local_uf(
     const uint32_t lidx = lid.y * 16u + lid.x;
 
     // 1. Cooperatively load 24x24 pixel halo [ox-4..ox+19] x [oy-4..oy+19] using work_stride.
-    for (uint32_t idx = lidx; idx < 576u; idx += 256u) {
-        uint32_t sy = idx / 24u;
-        uint32_t sx = idx - sy * 24u;
-        int hx = clamp(ox + int(sx) - 4, 0, W - 1);
-        int hy = clamp(oy + int(sy) - 4, 0, H - 1);
-        s_gray[sy][sx] = work_gray[uint32_t(hy) * params.work_stride + uint32_t(hx)];
+    //    Vectorized uchar4 fast path on aligned interior tiles (zero clamp / div-by-24).
+    if (ox >= 4 && oy >= 4 && ox + 20 <= W && oy + 20 <= H && (params.work_stride & 3u) == 0u) {
+        if (lidx < 144u) {
+            uint32_t sy = lidx / 6u;
+            uint32_t sx4 = lidx - sy * 6u;
+            uint32_t row_off = uint32_t(oy - 4 + int(sy)) * params.work_stride + uint32_t(ox - 4) + (sx4 << 2u);
+            uchar4 v4 = *reinterpret_cast<device const uchar4*>(work_gray + row_off);
+            uint32_t sx = sx4 << 2u;
+            s_gray[sy][sx + 0u] = v4.x;
+            s_gray[sy][sx + 1u] = v4.y;
+            s_gray[sy][sx + 2u] = v4.z;
+            s_gray[sy][sx + 3u] = v4.w;
+        }
+    } else {
+        for (uint32_t idx = lidx; idx < 576u; idx += 256u) {
+            uint32_t sy = idx / 24u;
+            uint32_t sx = idx - sy * 24u;
+            int hx = clamp(ox + int(sx) - 4, 0, W - 1);
+            int hy = clamp(oy + int(sy) - 4, 0, H - 1);
+            s_gray[sy][sx] = work_gray[uint32_t(hy) * params.work_stride + uint32_t(hx)];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2. First 36 threads compute min/max for each of the 6x6 4x4 sub-blocks.
-    if (lidx < 36u) {
-        uint32_t by = lidx / 6u;
-        uint32_t bx = lidx - by * 6u;
-        uint32_t y0 = by * 4u;
-        uint32_t x0 = bx * 4u;
+    // 2. First 144 threads (4 threads/block, 1 row/thread) compute 6x6 4x4 min/max via SIMD shuffles.
+    if (lidx < 144u) {
+        uint32_t blk = lidx >> 2u;
+        uint32_t row = lidx & 3u;
+        uint32_t by = blk / 6u;
+        uint32_t bx = blk - by * 6u;
+        uint32_t y0 = (by << 2u) + row;
+        uint32_t x0 = bx << 2u;
 
-        uint8_t bmin = 255u;
-        uint8_t bmax = 0u;
-        #pragma unroll
-        for (uint32_t dy = 0u; dy < 4u; ++dy) {
-            #pragma unroll
-            for (uint32_t dx = 0u; dx < 4u; ++dx) {
-                uint8_t gv = s_gray[y0 + dy][x0 + dx];
-                bmin = min(bmin, gv);
-                bmax = max(bmax, gv);
-            }
+        uint32_t v0 = uint32_t(s_gray[y0][x0 + 0u]);
+        uint32_t v1 = uint32_t(s_gray[y0][x0 + 1u]);
+        uint32_t v2 = uint32_t(s_gray[y0][x0 + 2u]);
+        uint32_t v3 = uint32_t(s_gray[y0][x0 + 3u]);
+        uint32_t rmin = min(min(v0, v1), min(v2, v3));
+        uint32_t rmax = max(max(v0, v1), max(v2, v3));
+        rmin = min(rmin, simd_shuffle_xor(rmin, 1u));
+        rmin = min(rmin, simd_shuffle_xor(rmin, 2u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 2u));
+        if (row == 0u) {
+            s_bmin[by][bx] = uint8_t(rmin);
+            s_bmax[by][bx] = uint8_t(rmax);
         }
-        s_bmin[by][bx] = bmin;
-        s_bmax[by][bx] = bmax;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -254,7 +251,8 @@ kernel void threshold_and_ccl_tile_local_uf(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 6. Emit flattened tile-local global root into uf_parent and zero uf_size / root_to_blob.
+    // 6. Flatten tile-local root, emit uf_parent, and zero uf_size + root_to_blob
+    //    ONLY for tile-local roots (cuts 6 B/px DRAM writes on ~95% of pixels!).
     if (in_bounds) {
         if (v == 127u) {
             uf_parent[gidx] = GPU_APRILTAG_INVALID_PIXEL;
@@ -271,9 +269,11 @@ kernel void threshold_and_ccl_tile_local_uf(
             const uint32_t r_lx = r_loc & 15u;
             const uint32_t r_glob = uint32_t(oy + int(r_ly)) * params.work_width + uint32_t(ox + int(r_lx));
             uf_parent[gidx] = r_glob;
+            if (r_loc == lidx) {
+                uf_size[gidx] = 0u;
+                root_to_blob[gidx] = 0u;
+            }
         }
-        uf_size[gidx] = 0u;
-        root_to_blob[gidx] = 0u;
     }
 }
 
@@ -282,9 +282,9 @@ kernel void threshold_and_ccl_tile_local_uf(
 // Dispatch: Indirect (indirect_args, offset 0 = active_tiles_tg), TG = (16, 16, 1)
 //
 // Threadgroup SRAM:
-//   s_val[16][16] =  256 B
-//   s_parent[256] = 1024 B (atomic_uint)
-//   Total         = 1280 B
+//   s_val[16][16]  =  256 B
+//   s_parent[256]  = 1024 B (atomic_uint)
+//   Total          = 1280 B
 // =============================================================================
 kernel void ccl_tile_local_uf(
     constant GpuFrameParams&  params           [[buffer(0)]],
@@ -359,7 +359,7 @@ kernel void ccl_tile_local_uf(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Emit flattened tile-local global root into uf_parent and zero uf_size / root_to_blob.
+    // Flatten tile-local root, emit uf_parent, and zero uf_size + root_to_blob only for roots.
     if (in_bounds) {
         if (v == 127u) {
             uf_parent[gidx] = GPU_APRILTAG_INVALID_PIXEL;
@@ -376,9 +376,11 @@ kernel void ccl_tile_local_uf(
             const uint32_t r_lx = r_loc & 15u;
             const uint32_t r_glob = uint32_t(oy + int(r_ly)) * params.work_width + uint32_t(ox + int(r_lx));
             uf_parent[gidx] = r_glob;
+            if (r_loc == lidx) {
+                uf_size[gidx] = 0u;
+                root_to_blob[gidx] = 0u;
+            }
         }
-        uf_size[gidx] = 0u;
-        root_to_blob[gidx] = 0u;
     }
 }
 
@@ -412,20 +414,27 @@ kernel void ccl_seam_stitch(
     const int H  = int(params.work_height);
     const uint32_t W_u = params.work_width;
     const uint32_t tx_cnt = params.tiles_x;
+    const uint32_t ty_cnt = params.tiles_y;
+    const uint32_t tx = uint32_t(tile.tile_x);
+    const uint32_t ty = uint32_t(tile.tile_y);
+
+    // Preload neighbor tile activity flags uniformly (eliminates repeated per-pixel tile_mask loads).
+    const bool top_act  = (ty > 0u) && (tile_mask[(ty - 1u) * tx_cnt + tx] != 0u);
+    const bool left_act = (tx > 0u) && (tile_mask[ty * tx_cnt + (tx - 1u)] != 0u);
 
     const uint32_t lane16 = tid & 15u;
 
     if (tid < 16u) {
         // Top seam vertical: (ox + i, oy) <-> (ox + i, oy - 1)
+        if (!top_act) return;
         const int gx = ox + int(lane16);
         const int gy = oy;
-        if (oy > 0 && gx < W && gy < H) {
+        if (gx < W && gy < H) {
             const uint32_t gidx = uint32_t(gy) * W_u + uint32_t(gx);
             const uint8_t v = thresh_img[gidx];
             if (v != 127u) {
-                const uint8_t v_u = s2_load_thresh_masked(thresh_img, tile_mask, gx, gy - 1, W, H, tx_cnt);
-                if (v_u == v) {
-                    const uint32_t uidx = gidx - W_u;
+                const uint32_t uidx = gidx - W_u;
+                if (thresh_img[uidx] == v) {
                     bool skip = false;
                     if (lane16 > 0u) {
                         skip = (thresh_img[gidx - 1u] == v && thresh_img[uidx - 1u] == v);
@@ -438,15 +447,15 @@ kernel void ccl_seam_stitch(
         }
     } else if (tid < 32u) {
         // Left seam horizontal: (ox, oy + i) <-> (ox - 1, oy + i)
+        if (!left_act) return;
         const int gx = ox;
         const int gy = oy + int(lane16);
-        if (ox > 0 && gx < W && gy < H) {
+        if (gx < W && gy < H) {
             const uint32_t gidx = uint32_t(gy) * W_u + uint32_t(gx);
             const uint8_t v = thresh_img[gidx];
             if (v != 127u) {
-                const uint8_t v_l = s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy, W, H, tx_cnt);
-                if (v_l == v) {
-                    const uint32_t lidx = gidx - 1u;
+                const uint32_t lidx = gidx - 1u;
+                if (thresh_img[lidx] == v) {
                     bool skip = false;
                     if (lane16 > 0u) {
                         skip = (thresh_img[gidx - W_u] == v && thresh_img[lidx - W_u] == v);
@@ -459,46 +468,66 @@ kernel void ccl_seam_stitch(
         }
     } else if (tid < 48u) {
         // Top seam diagonals (white = 255 only): up-left & up-right
+        if (ty == 0u) return;
+        const bool tl_act = (tx > 0u) && (tile_mask[(ty - 1u) * tx_cnt + (tx - 1u)] != 0u);
+        const bool tr_act = (tx + 1u < tx_cnt) && (tile_mask[(ty - 1u) * tx_cnt + (tx + 1u)] != 0u);
+        if (!top_act && !tl_act && !tr_act) return;
         const int gx = ox + int(lane16);
         const int gy = oy;
-        if (oy > 0 && gx < W && gy < H) {
+        if (gx < W && gy < H) {
             const uint32_t gidx = uint32_t(gy) * W_u + uint32_t(gx);
             if (thresh_img[gidx] == 255u) {
                 const uint32_t uidx = gidx - W_u;
-                const uint8_t v_u = s2_load_thresh_masked(thresh_img, tile_mask, gx, gy - 1, W, H, tx_cnt);
+                const uint8_t v_u = top_act ? thresh_img[uidx] : 127u;
                 if (v_u != 255u) {
-                    if (gx > 0 &&
-                        s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy - 1, W, H, tx_cnt) == 255u &&
-                        s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy, W, H, tx_cnt) != 255u) {
-                        s2_global_union(uf_parent, gidx, uidx - 1u);
+                    if (gx > 0) {
+                        const bool ul_act = (lane16 == 0u) ? tl_act : top_act;
+                        const bool l_act  = (lane16 == 0u) ? left_act : true;
+                        if (ul_act && thresh_img[uidx - 1u] == 255u &&
+                            (!l_act || thresh_img[gidx - 1u] != 255u)) {
+                            s2_global_union(uf_parent, gidx, uidx - 1u);
+                        }
                     }
-                    if (gx + 1 < W &&
-                        s2_load_thresh_masked(thresh_img, tile_mask, gx + 1, gy - 1, W, H, tx_cnt) == 255u &&
-                        s2_load_thresh_masked(thresh_img, tile_mask, gx + 1, gy, W, H, tx_cnt) != 255u) {
-                        s2_global_union(uf_parent, gidx, uidx + 1u);
+                    if (gx + 1 < W) {
+                        const bool ur_act = (lane16 == 15u) ? tr_act : top_act;
+                        const bool r_act  = (lane16 == 15u)
+                                                ? ((tx + 1u < tx_cnt) && (tile_mask[ty * tx_cnt + (tx + 1u)] != 0u))
+                                                : true;
+                        if (ur_act && thresh_img[uidx + 1u] == 255u &&
+                            (!r_act || thresh_img[gidx + 1u] != 255u)) {
+                            s2_global_union(uf_parent, gidx, uidx + 1u);
+                        }
                     }
                 }
             }
         }
     } else {
         // Left seam diagonals (white = 255 only): up-left (lane16 > 0) & down-left
+        if (tx == 0u) return;
+        const bool bl_act = (ty + 1u < ty_cnt) && (tile_mask[(ty + 1u) * tx_cnt + (tx - 1u)] != 0u);
+        if (!left_act && !bl_act) return;
         const int gx = ox;
         const int gy = oy + int(lane16);
-        if (ox > 0 && gx < W && gy < H) {
+        if (gx < W && gy < H) {
             const uint32_t gidx = uint32_t(gy) * W_u + uint32_t(gx);
             if (thresh_img[gidx] == 255u) {
                 const uint32_t lidx = gidx - 1u;
-                const uint8_t v_l = s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy, W, H, tx_cnt);
+                const uint8_t v_l = left_act ? thresh_img[lidx] : 127u;
                 if (v_l != 255u) {
-                    if (lane16 > 0u &&
-                        s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy - 1, W, H, tx_cnt) == 255u &&
+                    if (lane16 > 0u && left_act &&
+                        thresh_img[lidx - W_u] == 255u &&
                         thresh_img[gidx - W_u] != 255u) {
                         s2_global_union(uf_parent, gidx, lidx - W_u);
                     }
-                    if (gy + 1 < H &&
-                        s2_load_thresh_masked(thresh_img, tile_mask, gx - 1, gy + 1, W, H, tx_cnt) == 255u &&
-                        s2_load_thresh_masked(thresh_img, tile_mask, gx, gy + 1, W, H, tx_cnt) != 255u) {
-                        s2_global_union(uf_parent, gidx, lidx + W_u);
+                    if (gy + 1 < H) {
+                        const bool dl_act = (lane16 == 15u) ? bl_act : left_act;
+                        const bool d_act  = (lane16 == 15u)
+                                                ? ((ty + 1u < ty_cnt) && (tile_mask[(ty + 1u) * tx_cnt + tx] != 0u))
+                                                : true;
+                        if (dl_act && thresh_img[lidx + W_u] == 255u &&
+                            (!d_act || thresh_img[gidx + W_u] != 255u)) {
+                            s2_global_union(uf_parent, gidx, lidx + W_u);
+                        }
                     }
                 }
             }
@@ -510,8 +539,9 @@ kernel void ccl_seam_stitch(
 // 2c. ccl_flatten_and_count
 // Dispatch: Indirect (indirect_args, offset 0 = active_tiles_tg), TG = (16, 16, 1)
 //
-// Flattens uf_parent[gidx] to canonical root and accumulates uf_size[root]
-// with 32-lane SIMD ballot coalescing (up to 32x fewer global atomics).
+// Flattens uf_parent[gidx] to canonical root and merges Stage 2a tile-local
+// component sizes into global canonical roots with 1 atomic per merged
+// tile-local root (10-256x fewer global atomics than per-pixel counting!).
 // =============================================================================
 kernel void ccl_flatten_and_count(
     constant GpuFrameParams&  params           [[buffer(0)]],
@@ -527,52 +557,59 @@ kernel void ccl_flatten_and_count(
     }
 
     const GpuRoiTile tile = active_tile_list[tgid.x];
-    const int ox = int(tile.tile_x) * int(GPU_APRILTAG_ROI_TILE_SIZE);
-    const int oy = int(tile.tile_y) * int(GPU_APRILTAG_ROI_TILE_SIZE);
-    const int gx = ox + int(lid.x);
-    const int gy = oy + int(lid.y);
+    const int gx = int(tile.tile_x) * int(GPU_APRILTAG_ROI_TILE_SIZE) + int(lid.x);
+    const int gy = int(tile.tile_y) * int(GPU_APRILTAG_ROI_TILE_SIZE) + int(lid.y);
+    const bool in_bounds = (gx < int(params.work_width) && gy < int(params.work_height));
 
-    bool valid = false;
-    uint32_t root = 0u;
-
-    if (gx < int(params.work_width) && gy < int(params.work_height)) {
+    uint32_t cur = GPU_APRILTAG_INVALID_PIXEL;
+    if (in_bounds) {
         const uint32_t gidx = uint32_t(gy) * params.work_width + uint32_t(gx);
         device atomic_uint* a_parent = reinterpret_cast<device atomic_uint*>(uf_parent);
-        uint32_t p = atomic_load_explicit(&a_parent[gidx], memory_order_relaxed);
+        const uint32_t p = atomic_load_explicit(&a_parent[gidx], memory_order_relaxed);
         if (p != GPU_APRILTAG_INVALID_PIXEL) {
-            uint32_t cur = p;
-            while (true) {
-                uint32_t next = atomic_load_explicit(&a_parent[cur], memory_order_relaxed);
-                if (next == cur) {
-                    break;
+            cur = p;
+            if (cur != gidx) {
+                while (true) {
+                    const uint32_t next = atomic_load_explicit(&a_parent[cur], memory_order_relaxed);
+                    if (next == cur) {
+                        break;
+                    }
+                    cur = next;
                 }
-                cur = next;
+                if (cur != p) {
+                    atomic_store_explicit(&a_parent[gidx], cur, memory_order_relaxed);
+                }
             }
-            root = cur;
-            if (root != p) {
-                atomic_store_explicit(&a_parent[gidx], root, memory_order_relaxed);
-            }
-            valid = true;
         }
     }
 
-    // Bounded SIMD-group ballot coalescing:
-    // Up to 4 uniform iterations coalesce solid interiors (32x) and tag borders (8-16x).
-    // If a noisy SIMD group still has >4 distinct tiny roots remaining, all remaining
-    // lanes flush in parallel in a single step instead of serializing up to 32 iterations.
-    uint32_t active_mask = s2_simd_ballot_u32(valid);
-    for (uint32_t iter = 0u; iter < 4u && active_mask != 0u; ++iter) {
-        const uint32_t leader = ctz(active_mask);
-        const uint32_t target_root = simd_broadcast(root, uint16_t(leader));
-        const bool match = valid && (root == target_root);
-        const uint32_t match_mask = s2_simd_ballot_u32(match);
-        if (lane_id == leader) {
-            atomic_fetch_add_explicit(&uf_size[target_root], popcount(match_mask), memory_order_relaxed);
-        }
-        active_mask &= ~match_mask;
+    // Full-warp SIMD coalesced counting: fast 1-ballot exit when all valid lanes share
+    // one root, otherwise up to 4 ballot coalescing rounds across both 16-pixel rows
+    // (cuts global atomics 2x vs run-length on edges/stripes, zero uf_size reads!).
+    uint32_t rem = s2_simd_ballot_u32(cur != GPU_APRILTAG_INVALID_PIXEL);
+    if (rem == 0u) {
+        return;
     }
-    if ((active_mask & (1u << lane_id)) != 0u) {
-        atomic_fetch_add_explicit(&uf_size[root], 1u, memory_order_relaxed);
+
+    const uint32_t first_lane = uint32_t(ctz(rem));
+    const uint32_t first_root = simd_shuffle(cur, uint16_t(first_lane));
+    const uint32_t first_match = rem & s2_simd_ballot_u32(cur == first_root);
+    if (lane_id == first_lane) {
+        atomic_fetch_add_explicit(&uf_size[first_root], uint32_t(popcount(first_match)), memory_order_relaxed);
+    }
+    rem &= ~first_match;
+
+    for (uint32_t iter = 0u; iter < 3u && rem != 0u; ++iter) {
+        const uint32_t leader = uint32_t(ctz(rem));
+        const uint32_t lroot  = simd_shuffle(cur, uint16_t(leader));
+        const uint32_t match  = rem & s2_simd_ballot_u32(cur == lroot);
+        if (lane_id == leader) {
+            atomic_fetch_add_explicit(&uf_size[lroot], uint32_t(popcount(match)), memory_order_relaxed);
+        }
+        rem &= ~match;
+    }
+    if ((rem & (1u << lane_id)) != 0u) {
+        atomic_fetch_add_explicit(&uf_size[cur], 1u, memory_order_relaxed);
     }
 }
 

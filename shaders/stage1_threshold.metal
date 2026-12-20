@@ -39,36 +39,53 @@ kernel void adaptive_threshold_active_tiles(
     const uint32_t tid = lid.y * 16u + lid.x;
 
     // 1. Cooperatively load 24x24 pixel halo [ox-4..ox+19] x [oy-4..oy+19],
-    //    clamped to [0..work_width-1] x [0..work_height-1].
-    for (uint32_t idx = tid; idx < 576u; idx += 256u) {
-        uint32_t sy = idx / 24u;
-        uint32_t sx = idx - sy * 24u;
-        int gx = clamp(ox + int(sx) - 4, 0, W - 1);
-        int gy = clamp(oy + int(sy) - 4, 0, H - 1);
-        s_gray[sy][sx] = work_gray[uint32_t(gy) * params.work_stride + uint32_t(gx)];
+    //    using vectorized uchar4 loads on aligned interior tiles.
+    if (ox >= 4 && oy >= 4 && ox + 20 <= W && oy + 20 <= H && (params.work_stride & 3u) == 0u) {
+        if (tid < 144u) {
+            uint32_t sy = tid / 6u;
+            uint32_t sx4 = tid - sy * 6u;
+            uint32_t row_off = uint32_t(oy - 4 + int(sy)) * params.work_stride + uint32_t(ox - 4) + (sx4 << 2u);
+            uchar4 v4 = *reinterpret_cast<device const uchar4*>(work_gray + row_off);
+            uint32_t sx = sx4 << 2u;
+            s_gray[sy][sx + 0u] = v4.x;
+            s_gray[sy][sx + 1u] = v4.y;
+            s_gray[sy][sx + 2u] = v4.z;
+            s_gray[sy][sx + 3u] = v4.w;
+        }
+    } else {
+        for (uint32_t idx = tid; idx < 576u; idx += 256u) {
+            uint32_t sy = idx / 24u;
+            uint32_t sx = idx - sy * 24u;
+            int gx = clamp(ox + int(sx) - 4, 0, W - 1);
+            int gy = clamp(oy + int(sy) - 4, 0, H - 1);
+            s_gray[sy][sx] = work_gray[uint32_t(gy) * params.work_stride + uint32_t(gx)];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2. First 36 threads compute min/max for each of the 6x6 4x4 sub-blocks.
-    if (tid < 36u) {
-        uint32_t by = tid / 6u;
-        uint32_t bx = tid - by * 6u;
-        uint32_t y0 = by * 4u;
-        uint32_t x0 = bx * 4u;
+    // 2. First 144 threads (4 threads/block, 1 row/thread) compute 6x6 4x4 min/max via SIMD shuffles.
+    if (tid < 144u) {
+        uint32_t blk = tid >> 2u;
+        uint32_t row = tid & 3u;
+        uint32_t by = blk / 6u;
+        uint32_t bx = blk - by * 6u;
+        uint32_t y0 = (by << 2u) + row;
+        uint32_t x0 = bx << 2u;
 
-        uint8_t bmin = 255u;
-        uint8_t bmax = 0u;
-        #pragma unroll
-        for (uint32_t dy = 0u; dy < 4u; ++dy) {
-            #pragma unroll
-            for (uint32_t dx = 0u; dx < 4u; ++dx) {
-                uint8_t v = s_gray[y0 + dy][x0 + dx];
-                bmin = min(bmin, v);
-                bmax = max(bmax, v);
-            }
+        uint32_t v0 = uint32_t(s_gray[y0][x0 + 0u]);
+        uint32_t v1 = uint32_t(s_gray[y0][x0 + 1u]);
+        uint32_t v2 = uint32_t(s_gray[y0][x0 + 2u]);
+        uint32_t v3 = uint32_t(s_gray[y0][x0 + 3u]);
+        uint32_t rmin = min(min(v0, v1), min(v2, v3));
+        uint32_t rmax = max(max(v0, v1), max(v2, v3));
+        rmin = min(rmin, simd_shuffle_xor(rmin, 1u));
+        rmin = min(rmin, simd_shuffle_xor(rmin, 2u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 2u));
+        if (row == 0u) {
+            s_bmin[by][bx] = uint8_t(rmin);
+            s_bmax[by][bx] = uint8_t(rmax);
         }
-        s_bmin[by][bx] = bmin;
-        s_bmax[by][bx] = bmax;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

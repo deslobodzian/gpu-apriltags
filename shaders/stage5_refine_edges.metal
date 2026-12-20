@@ -357,14 +357,15 @@ kernel void refine_quad_edges(
     const float2 grad_n = pol * n_hat;
     const float2 u_mid = 0.5f * (u_pa + u_pb);
 
-    // Per-lane register arrays (max 128 samples / 32 lanes = 4 samples per lane).
-    float reg_s[4];
-    float reg_n[4];
-    float reg_w[4];
+    // Per-lane register arrays (max 64 samples / 32 lanes = 2 samples per lane).
+    float reg_s[2];
+    float reg_n[2];
+    float reg_w[2];
+    float reg_ew[2];
     uint  reg_cnt = 0u;
 
     if (u_edge_len >= 4.0f && isfinite(u_edge_len)) {
-      const uint nsamples = clamp(uint(u_edge_len * 0.25f), 32u, 128u);
+      const uint nsamples = clamp(uint(u_edge_len * 0.25f), 32u, 64u);
       const float corner_inset = clamp(2.0f * inv_len, 1.0f / float(nsamples + 1u), 0.14f);
       const float span = 1.0f - 2.0f * corner_inset;
 
@@ -375,11 +376,16 @@ kernel void refine_quad_edges(
       } else {
         max_range = (u_edge_len >= 28.0f) ? min(base_range + 1, 6) : min(base_range, 4);
       }
-      const float step_len = 0.25f;
-      const int max_steps = 8 * max_range + 1;       // [-max_range, +max_range] at 0.25 px
-      const int total_prof = max_steps + 8;          // [-max_range-1, +max_range+1] at 0.25 px (<= 65)
-
-      float prof[72];
+      // Restrict narrow +/-0.5 px centered diff (at 0.25 px step) strictly to genuine
+      // tiny tags (10..18 px edges, where a 1.25-2.25 px black border would otherwise let
+      // +/-1.0 px probes encroach on interior payload bits). All >= 18 px edges use smooth
+      // +/-1.0 px diff at 0.50 px Nyquist step — both share the exact same 5-register window!
+      const bool narrow_diff = (u_edge_len >= 10.0f && u_edge_len < 18.0f);
+      const float step_len = narrow_diff ? 0.25f : 0.50f;
+      const int dh_half_steps = 2;                   // +/-0.5 px (narrow) or +/-1.0 px (normal)
+      const int dh_steps = 4;
+      const int max_steps = (narrow_diff ? 8 : 4) * max_range + 1;
+      const int total_prof = max_steps + dh_steps;
 
       for (uint s = simd_lane; s < nsamples; s += 32u) {
         const float t = (float(s) + 0.5f) / float(nsamples);
@@ -399,102 +405,164 @@ kernel void refine_quad_edges(
           }
         }
 
-        // Single-pass 1D normal intensity profile (half the memory fetches of dual-probe).
-        const float n_start = -float(max_range + 1);
+        // Single-pass 5-register shift buffer (eliminates 288B private stack array spill).
+        // On genuine tiny tags (narrow_diff: 10..18 px edges, where 2*cell_px <= 4.5 px can
+        // overlap [-max_range, +max_range]), split into contiguous positive-gradient lobes so
+        // interior payload bit edges cannot contaminate the outer border centroid.
+        // On >= 18 px edges, 2*cell_px >= 4.5 px sits outside max_range, so whole-window
+        // integration preserves true blur width (lobe_std) and suppresses random noise spikes.
+        const float n_start = -float(max_range) - step_len * float(dh_half_steps);
+        float w0 = -1.0f, w1 = -1.0f, w2 = -1.0f, w3 = -1.0f, w4 = -1.0f;
+
+        float cur_Mn = 0.0f, cur_Mnn = 0.0f, cur_Mw = 0.0f, cur_peak = 0.0f;
+        float best_Mn = 0.0f, best_Mnn = 0.0f, best_Mw = 0.0f, best_peak = 0.0f;
+        float best_score = 0.0f;
+
         for (int k = 0; k < total_prof; ++k) {
           float nk = n_start + step_len * float(k);
-          prof[k] = s5_sample_bilinear(
+          float v = s5_sample_bilinear(
               full_gray, params.full_width, params.full_height, params.full_stride,
               p0_d.x + nk * n_d.x, p0_d.y + nk * n_d.y);
-        }
+          w0 = w1; w1 = w2; w2 = w3; w3 = w4; w4 = v;
 
-        float Mn = 0.0f;
-        float Mnn = 0.0f;
-        float Mw = 0.0f;
-        float peak_diff = 0.0f;
-        int   peak_step = max_steps / 2;
-
-        for (int step = 0; step < max_steps; ++step) {
-          float g1 = prof[step + 8];
-          float g2 = prof[step];
-          if (g1 < 0.0f || g2 < 0.0f) {
+          if (k < dh_steps) {
             continue;
           }
-          float diff = g1 - g2;
-          if (diff <= 0.0f) {
-            continue;
+          float g1 = w4;
+          float g2 = w0;
+          float diff = (g1 >= 0.0f && g2 >= 0.0f) ? (g1 - g2) : -1.0f;
+
+          if (diff > 0.0f) {
+            float n = -float(max_range) + step_len * float(k - dh_steps);
+            float w = diff * diff;
+            cur_Mn  += w * n;
+            cur_Mnn += w * n * n;
+            cur_Mw  += w;
+            if (diff > cur_peak) {
+              cur_peak = diff;
+            }
+          } else if (narrow_diff && cur_Mw > 0.0f) {
+            float lobe_n = cur_Mn / cur_Mw;
+            float score = cur_peak / (1.0f + 0.12f * fabs(lobe_n));
+            if (score > best_score) {
+              best_score = score;
+              best_Mn   = cur_Mn;
+              best_Mnn  = cur_Mnn;
+              best_Mw   = cur_Mw;
+              best_peak = cur_peak;
+            }
+            cur_Mn = 0.0f; cur_Mnn = 0.0f; cur_Mw = 0.0f; cur_peak = 0.0f;
           }
-          float n = -float(max_range) + step_len * float(step);
-          float w = diff * diff;
-          Mn  += w * n;
-          Mnn += w * n * n;
-          Mw  += w;
-          if (diff > peak_diff) {
-            peak_diff = diff;
-            peak_step = step;
+        }
+        if (cur_Mw > 0.0f) {
+          float lobe_n = cur_Mn / cur_Mw;
+          float score = cur_peak / (1.0f + 0.12f * fabs(lobe_n));
+          if (score > best_score) {
+            best_score = score;
+            best_Mn   = cur_Mn;
+            best_Mnn  = cur_Mnn;
+            best_Mw   = cur_Mw;
+            best_peak = cur_peak;
           }
         }
 
-        if (Mw > 0.0f && peak_diff >= 3.0f) {
-          float n_grad = Mn / Mw;
-          float lobe_var = max(0.0f, Mnn / Mw - n_grad * n_grad);
+        if (best_Mw > 0.0f && best_peak >= 3.0f) {
+          float n_grad = best_Mn / best_Mw;
+          float lobe_var = max(0.0f, best_Mnn / best_Mw - n_grad * n_grad);
           float lobe_std = sqrt(lobe_var);
           float n0 = n_grad;
 
           // Blur-adaptive subpixel locator: switch smoothly from gradient centroid
           // to local black/white midpoint intensity crossing when gradient lobe is wide.
+          // Rescans outward on-demand (zero prof[72] spill) with an extended plateau
+          // bound so wide defocus / motion-blur ramps locate their true midpoint.
           if (lobe_std > 1.15f) {
-            int center_k = peak_step + 4;
-            float i_black = 255.0f;
-            float i_white = 0.0f;
-            bool has_b = false;
-            bool has_w = false;
-            for (int k = 0; k <= center_k; ++k) {
-              if (prof[k] >= 0.0f) {
-                i_black = min(i_black, prof[k]);
-                has_b = true;
-              }
-            }
-            for (int k = center_k; k < total_prof; ++k) {
-              if (prof[k] >= 0.0f) {
-                i_white = max(i_white, prof[k]);
-                has_w = true;
-              }
-            }
-            if (has_b && has_w && (i_white - i_black) >= 12.0f) {
-              float i_mid = 0.5f * (i_black + i_white);
-              float best_dist = 1e9f;
-              float n_mid = n_grad;
-              bool found_mid = false;
-              for (int k = 0; k + 1 < total_prof; ++k) {
-                float v0 = prof[k];
-                float v1 = prof[k + 1];
-                if (v0 >= 0.0f && v1 >= 0.0f && v0 <= i_mid && v1 >= i_mid && (v1 - v0) > 1e-3f) {
-                  float frac = (i_mid - v0) / (v1 - v0);
-                  float cand_n = n_start + step_len * (float(k) + frac);
-                  float d_peak = fabs(cand_n - n_grad);
-                  if (d_peak < best_dist) {
-                    best_dist = d_peak;
-                    n_mid = cand_n;
-                    found_mid = true;
-                  }
+            float v_c = s5_sample_bilinear(
+                full_gray, params.full_width, params.full_height, params.full_stride,
+                p0_d.x + n_grad * n_d.x, p0_d.y + n_grad * n_d.y);
+            if (v_c >= 0.0f) {
+              float cell_px_est = u_edge_len * 0.125f;
+              float ext = clamp(0.85f * cell_px_est, float(max_range + 1), 10.0f);
+              int max_ext_steps = int(ext * 2.0f); // 0.5 px steps
+
+              float i_black = v_c;
+              int stall = 0;
+              for (int d = 1; d <= max_ext_steps; ++d) {
+                float nd = n_grad - 0.5f * float(d);
+                float vb = s5_sample_bilinear(
+                    full_gray, params.full_width, params.full_height, params.full_stride,
+                    p0_d.x + nd * n_d.x, p0_d.y + nd * n_d.y);
+                if (vb < 0.0f) break;
+                if (vb < i_black - 0.25f) {
+                  i_black = vb;
+                  stall = 0;
+                } else {
+                  i_black = min(i_black, vb);
+                  if (vb > i_black + 10.0f) break;
+                  if (++stall >= 3 && d >= 4) break;
                 }
               }
-              if (found_mid && best_dist <= 2.5f) {
-                float blend = clamp((lobe_std - 1.15f) / 0.85f, 0.0f, 1.0f);
-                n0 = mix(n_grad, n_mid, blend);
+
+              float i_white = v_c;
+              stall = 0;
+              for (int d = 1; d <= max_ext_steps; ++d) {
+                float nd = n_grad + 0.5f * float(d);
+                float vw = s5_sample_bilinear(
+                    full_gray, params.full_width, params.full_height, params.full_stride,
+                    p0_d.x + nd * n_d.x, p0_d.y + nd * n_d.y);
+                if (vw < 0.0f) break;
+                if (vw > i_white + 0.25f) {
+                  i_white = vw;
+                  stall = 0;
+                } else {
+                  i_white = max(i_white, vw);
+                  if (vw < i_white - 10.0f) break;
+                  if (++stall >= 3 && d >= 4) break;
+                }
+              }
+
+              if ((i_white - i_black) >= 12.0f) {
+                float i_mid = 0.5f * (i_black + i_white);
+                float dir = (v_c < i_mid) ? 1.0f : -1.0f;
+                float n_prev = n_grad;
+                float v_prev = v_c;
+                float n_mid = n_grad;
+                bool found_mid = false;
+                int max_mid_steps = int(min(ext, 4.5f) * 4.0f); // 0.25 px steps
+                for (int d = 1; d <= max_mid_steps; ++d) {
+                  float n_cur = n_grad + dir * (0.25f * float(d));
+                  float v_cur = s5_sample_bilinear(
+                      full_gray, params.full_width, params.full_height, params.full_stride,
+                      p0_d.x + n_cur * n_d.x, p0_d.y + n_cur * n_d.y);
+                  if (v_cur < 0.0f) break;
+                  if ((dir > 0.0f && v_cur >= i_mid) || (dir < 0.0f && v_cur <= i_mid)) {
+                    float denom = v_cur - v_prev;
+                    if (fabs(denom) > 1e-3f) {
+                      float frac = clamp((i_mid - v_prev) / denom, 0.0f, 1.0f);
+                      n_mid = n_prev + frac * (n_cur - n_prev);
+                      found_mid = true;
+                    }
+                    break;
+                  }
+                  n_prev = n_cur;
+                  v_prev = v_cur;
+                }
+                if (found_mid) {
+                  float blend = clamp((lobe_std - 1.15f) / 0.85f, 0.0f, 1.0f);
+                  n0 = mix(n_grad, n_mid, blend);
+                }
               }
             }
           }
 
           float2 best_d = p0_d + n0 * n_d;
           float2 best_u = use_dist ? s5_undistort(params, best_d) : best_d;
-          if (isfinite(best_u.x) && isfinite(best_u.y) && reg_cnt < 4u) {
+          if (isfinite(best_u.x) && isfinite(best_u.y) && reg_cnt < 2u) {
             float2 rel = best_u - u_mid;
             reg_s[reg_cnt] = dot(rel, t_hat);
             reg_n[reg_cnt] = dot(rel, n_hat);
             // Gradient-strength weighting (bounded linear contrast weight)
-            reg_w[reg_cnt] = min(peak_diff, 160.0f);
+            reg_w[reg_cnt] = min(best_peak, 160.0f);
             reg_cnt++;
           }
         }
@@ -527,6 +595,7 @@ kernel void refine_quad_edges(
             hw = (ar <= delta) ? 1.0f : (delta / ar);
           }
           float ew = reg_w[k] * hw;
+          reg_ew[k] = ew;
           lw += ew;
           ls += ew * reg_s[k];
           ln += ew * reg_n[k];
@@ -541,15 +610,10 @@ kernel void refine_quad_edges(
         s_bar = simd_sum(ls) * inv_sw;
         n_bar = simd_sum(ln) * inv_sw;
 
-        // Centered second moments: zero catastrophic cancellation!
+        // Centered second moments reusing cached reg_ew[k]: zero catastrophic cancellation!
         float lss = 0.0f, lsn = 0.0f, lwr2 = 0.0f;
         for (uint k = 0u; k < reg_cnt; ++k) {
-          float hw = 1.0f;
-          if (irls > 0) {
-            float ar = fabs((reg_n[k] - (a * reg_s[k] + b)) * inv_norm);
-            hw = (ar <= delta) ? 1.0f : (delta / ar);
-          }
-          float ew = reg_w[k] * hw;
+          float ew = reg_ew[k];
           float ds = reg_s[k] - s_bar;
           float dn = reg_n[k] - n_bar;
           lss += ew * ds * ds;
@@ -682,7 +746,12 @@ kernel void refine_quad_edges(
         float J00, J01, J10, J11;
         float2 cand_d = s5_distort_with_jacobian(params, cand_u, J00, J01, J10, J11);
         float2 delta = cand_d - pts[j];
-        if (!isfinite(cand_d.x) || !isfinite(cand_d.y) || dot(delta, delta) > max_shift_sq) {
+        const float min_x = min(0.0f, pts[j].x) - 2.0f;
+        const float min_y = min(0.0f, pts[j].y) - 2.0f;
+        const float max_x = max(float(params.full_width), pts[j].x) + 2.0f;
+        const float max_y = max(float(params.full_height), pts[j].y) + 2.0f;
+        if (!isfinite(cand_d.x) || !isfinite(cand_d.y) || dot(delta, delta) > max_shift_sq ||
+            cand_d.x < min_x || cand_d.y < min_y || cand_d.x > max_x || cand_d.y > max_y) {
           corner_ok[j] = false;
           all_corners = false;
           continue;

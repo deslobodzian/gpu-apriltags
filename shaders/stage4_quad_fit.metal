@@ -37,40 +37,43 @@ static inline float s4_pseudo_angle(float dx, float dy) {
     return quadrant + ratio;
 }
 
-// 256-thread (8 SIMD groups) inclusive prefix sum for float in threadgroup SRAM.
-static inline float s4_tg_inclusive_scan_f256(
-    float val,
+// Fused 256-thread (8 SIMD groups) bounding-box reduction (2 barriers, dedicated output).
+// Returns uint4(min_x, max_x, min_y, max_y).
+static inline uint4 s4_tg_bbox_u256(
+    uint32_t l_min_x,
+    uint32_t l_max_x,
+    uint32_t l_min_y,
+    uint32_t l_max_y,
     uint32_t sg_id,
     uint32_t lane_id,
-    threadgroup float* s_sg) {
+    threadgroup uint4* s_sg,
+    threadgroup uint4& s_out) {
 
-    float lane_incl = simd_prefix_inclusive_sum(val);
-    float sg_tot = simd_sum(val);
+    uint4 sg_v = uint4(simd_min(l_min_x), simd_max(l_max_x),
+                       simd_min(l_min_y), simd_max(l_max_y));
     if (lane_id == 0u) {
-        s_sg[sg_id] = sg_tot;
+        s_sg[sg_id] = sg_v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg_id == 0u) {
-        float x = (lane_id < 8u) ? s_sg[lane_id] : 0.0f;
-        float x_excl = simd_prefix_exclusive_sum(x);
-        if (lane_id < 8u) {
-            s_sg[lane_id] = x_excl;
+        uint4 v = (lane_id < 8u) ? s_sg[lane_id] : uint4(0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0u);
+        uint4 res = uint4(simd_min(v.x), simd_max(v.y), simd_min(v.z), simd_max(v.w));
+        if (lane_id == 0u) {
+            s_out = res;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float out = lane_incl + s_sg[sg_id];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return out;
+    return s_out;
 }
 
-// 256-thread float sum reduction.
+// 256-thread float sum reduction (2 barriers, dedicated output).
 static inline float s4_tg_sum_f256(
     float val,
     uint32_t sg_id,
     uint32_t lane_id,
-    threadgroup float* s_sg) {
+    threadgroup float* s_sg,
+    threadgroup float& s_out) {
 
     float sg_s = simd_sum(val);
     if (lane_id == 0u) {
@@ -82,65 +85,11 @@ static inline float s4_tg_sum_f256(
         float x = (lane_id < 8u) ? s_sg[lane_id] : 0.0f;
         float tot = simd_sum(x);
         if (lane_id == 0u) {
-            s_sg[0] = tot;
+            s_out = tot;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float out = s_sg[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return out;
-}
-
-// 256-thread uint32 min reduction.
-static inline uint32_t s4_tg_min_u256(
-    uint32_t val,
-    uint32_t sg_id,
-    uint32_t lane_id,
-    threadgroup uint32_t* s_sg) {
-
-    uint32_t sg_m = simd_min(val);
-    if (lane_id == 0u) {
-        s_sg[sg_id] = sg_m;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg_id == 0u) {
-        uint32_t x = (lane_id < 8u) ? s_sg[lane_id] : 0xFFFFFFFFu;
-        uint32_t m = simd_min(x);
-        if (lane_id == 0u) {
-            s_sg[0] = m;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint32_t out = s_sg[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return out;
-}
-
-// 256-thread uint32 max reduction.
-static inline uint32_t s4_tg_max_u256(
-    uint32_t val,
-    uint32_t sg_id,
-    uint32_t lane_id,
-    threadgroup uint32_t* s_sg) {
-
-    uint32_t sg_m = simd_max(val);
-    if (lane_id == 0u) {
-        s_sg[sg_id] = sg_m;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg_id == 0u) {
-        uint32_t x = (lane_id < 8u) ? s_sg[lane_id] : 0u;
-        uint32_t m = simd_max(x);
-        if (lane_id == 0u) {
-            s_sg[0] = m;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint32_t out = s_sg[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return out;
+    return s_out;
 }
 
 // 256-thread (8 SIMD groups) exclusive prefix sum for uint32 in threadgroup SRAM.
@@ -178,10 +127,62 @@ static inline uint32_t s4_tg_exclusive_scan_u256(
     return out;
 }
 
-// Exact O(1) query of centroid-centered cumulative moments [0..idx] inclusive
-// from 4-point blocked prefix sums + packed s_xy SRAM.
+// Register-level 32-lane SIMD bitonic merge (j = 16, 8, 4, 2, 1) with deterministic
+// (theta, xy) tie-breaking. Zero threadgroup barriers and zero SRAM traffic!
+static inline void s4_simd_bitonic_merge32(
+    thread float&    t,
+    thread uint32_t& xy,
+    uint32_t         lane_id,
+    bool             asc) {
+
+    #pragma unroll
+    for (uint32_t j = 16u; j > 0u; j >>= 1u) {
+        float    pt  = simd_shuffle_xor(t,  uint16_t(j));
+        uint32_t pxy = simd_shuffle_xor(xy, uint16_t(j));
+        bool upper    = ((lane_id & j) != 0u);
+        bool want_max = (asc == upper);
+        bool is_gt    = (t > pt) || (t == pt && xy > pxy);
+        bool is_lt    = (t < pt) || (t == pt && xy < pxy);
+        if (want_max ? is_lt : is_gt) {
+            t  = pt;
+            xy = pxy;
+        }
+    }
+}
+
+// Register-level 32-lane full SIMD bitonic sort (k = 2, 4, 8, 16, 32).
+// Eliminates all 15 barriers of the first 5 bitonic stages.
+static inline void s4_simd_bitonic_sort32(
+    thread float&    t,
+    thread uint32_t& xy,
+    uint32_t         lane_id,
+    bool             final_asc) {
+
+    #pragma unroll
+    for (uint32_t k = 2u; k <= 16u; k <<= 1u) {
+        bool asc = ((lane_id & k) == 0u);
+        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+            float    pt  = simd_shuffle_xor(t,  uint16_t(j));
+            uint32_t pxy = simd_shuffle_xor(xy, uint16_t(j));
+            bool upper    = ((lane_id & j) != 0u);
+            bool want_max = (asc == upper);
+            bool is_gt    = (t > pt) || (t == pt && xy > pxy);
+            bool is_lt    = (t < pt) || (t == pt && xy < pxy);
+            if (want_max ? is_lt : is_gt) {
+                t  = pt;
+                xy = pxy;
+            }
+        }
+    }
+    s4_simd_bitonic_merge32(t, xy, lane_id, final_asc);
+}
+
+// Exact O(1) query of centroid-centered cumulative moments [0..idx] inclusive.
+// When exact_prefix is true (N <= 256, ~75% of clusters), reads s_m*[idx] directly in 5 loads
+// with zero loop and zero s_xy recomputation! Otherwise uses 4-point blocked prefix sums.
 static inline void s4_query_prefix(
     uint32_t                    idx,
+    bool                        exact_prefix,
     float                       cx_w,
     float                       cy_w,
     threadgroup const uint32_t* s_xy,
@@ -195,6 +196,15 @@ static inline void s4_query_prefix(
     thread float&               out_mxx,
     thread float&               out_myy,
     thread float&               out_mxy) {
+
+    if (exact_prefix) {
+        out_mx  = s_mx[idx];
+        out_my  = s_my[idx];
+        out_mxx = s_mxx[idx];
+        out_myy = s_myy[idx];
+        out_mxy = s_mxy[idx];
+        return;
+    }
 
     uint32_t b = idx >> 2u;
     uint32_t rem = idx & 3u;
@@ -240,6 +250,7 @@ static inline float4 s4_fit_line(
     uint32_t                    i0,
     uint32_t                    i1,
     uint32_t                    N,
+    bool                        exact_prefix,
     float                       cx_w,
     float                       cy_w,
     threadgroup const uint32_t* s_xy,
@@ -257,11 +268,11 @@ static inline float4 s4_fit_line(
 
     if (i0 < i1) {
         count = i1 - i0 + 1u;
-        s4_query_prefix(i1, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
+        s4_query_prefix(i1, exact_prefix, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
                         Mx, My, Mxx, Myy, Mxy);
         if (i0 > 0u) {
             float ax, ay, axx, ayy, axy;
-            s4_query_prefix(i0 - 1u, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
+            s4_query_prefix(i0 - 1u, exact_prefix, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
                             ax, ay, axx, ayy, axy);
             Mx  -= ax;
             My  -= ay;
@@ -272,20 +283,19 @@ static inline float4 s4_fit_line(
     } else {
         // Wrap-around: [i0..N-1] U [0..i1]
         count = N - i0 + i1 + 1u;
-        float tx, ty, txx, tyy, txy;
-        uint32_t last_b = (N - 1u) >> 2u;
-        tx  = s_mx[last_b];
-        ty  = s_my[last_b];
-        txx = s_mxx[last_b];
-        tyy = s_myy[last_b];
-        txy = s_mxy[last_b];
+        uint32_t last_b = exact_prefix ? (N - 1u) : ((N - 1u) >> 2u);
+        float tx  = s_mx[last_b];
+        float ty  = s_my[last_b];
+        float txx = s_mxx[last_b];
+        float tyy = s_myy[last_b];
+        float txy = s_mxy[last_b];
 
         float ax, ay, axx, ayy, axy;
-        s4_query_prefix(i0 - 1u, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
+        s4_query_prefix(i0 - 1u, exact_prefix, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
                         ax, ay, axx, ayy, axy);
 
         float bx, by, bxx, byy, bxy;
-        s4_query_prefix(i1, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
+        s4_query_prefix(i1, exact_prefix, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
                         bx, by, bxx, byy, bxy);
 
         Mx  = (tx  - ax)  + bx;
@@ -411,9 +421,9 @@ kernel void fit_quads_per_cluster(
     // =========================================================================
     // Threadgroup SRAM layout (Total = 13,568 bytes <= 16 KB!)
     //   s_xy[1024]  : 4,096 B  packed (y2 << 16) | x2 (atomic angular bins when count > 1024)
-    //   s_buf[1024] : 4,096 B  reused: Phase 2 pseudo-angle -> Phase 5 corner error
+    //   s_buf[1024] : 4,096 B  reused: P2 angle -> P4 err -> P4 compacted maxima -> P5 edge LUT
     //   s_mx..mxy   : 5,120 B  5 * 256 * 4 B blocked cumulative FP32 moments
-    //   scratch     :   256 B  reductions + top-K maxima indices
+    //   scratch     :   256 B  fused reductions + top-K maxima indices
     // =========================================================================
     threadgroup uint32_t s_xy[1024];
     threadgroup float    s_buf[1024];
@@ -424,17 +434,22 @@ kernel void fit_quads_per_cluster(
     threadgroup float*   s_myy = reinterpret_cast<threadgroup float*>(s_raw_moments + 768);
     threadgroup float*   s_mxy = reinterpret_cast<threadgroup float*>(s_raw_moments + 1024);
 
-    threadgroup float    s_sg_f[8];
-    threadgroup uint32_t s_sg_u[8];
-    threadgroup uint16_t s_maxima[16];
-    threadgroup uint32_t s_num_maxima;
-    threadgroup float4   s_best_lines[4];
+    // Compact shared scratch (<= 256 B): s_sg_5 aliased with s_sg_u4 / s_sg_f / s_sg_u across phases.
+    threadgroup uint32_t s_scratch[56]; // 224 B
+    threadgroup uint4*    s_sg_u4 = reinterpret_cast<threadgroup uint4*>(s_scratch);          // 32 u32 (8x uint4)
+    threadgroup float*    s_sg_f  = reinterpret_cast<threadgroup float*>(s_scratch);          // 8 floats (or 40 for 5x8)
+    threadgroup uint32_t* s_sg_u  = s_scratch + 8;                                            // 8 u32
+    threadgroup uint16_t  s_maxima[12];
+    threadgroup uint32_t  s_num_maxima;
+    threadgroup uint4     s_bbox_out;
+    threadgroup float     s_dot_out;
+
+    // Wave A contract: params._pad_params[0] carries allowed_polarity_mask (bit 0 = normal,
+    // bit 1 = reversed, 0 = unset/allow both).
+    const uint32_t pol_mask = params._pad_params[0];
 
     // -------------------------------------------------------------------------
-    // Phase 1 & 2: Order-Independent BBox, Polarity, & Bit-Exact Angular Ordering
-    //   - span.count <= 1024: exact load + bitonic sort with (theta, xy) tie-break
-    //   - span.count >  1024: exact full-cluster bbox + 1024-bin atomic_min angular
-    //     bucketing + compaction (100% order-independent, skips bitonic sort!)
+    // Phase 1 & 2: Order-Independent BBox, Polarity Early-Reject & SIMD Bitonic Sort
     // -------------------------------------------------------------------------
     uint32_t N = 0u;
     float cx_w = 0.0f;
@@ -443,10 +458,12 @@ kernel void fit_quads_per_cluster(
 
     if (span.count <= uint32_t(GPU_APRILTAG_MAX_CLUSTER_POINTS)) {
         N = span.count;
-        uint32_t M = 1u;
+        uint32_t M = 32u;
         while (M < N) {
             M <<= 1u;
         }
+
+        const uint32_t k_iters_p1 = (N <= 256u) ? 1u : 4u;
 
         uint16_t r_x2[4];
         uint16_t r_y2[4];
@@ -458,7 +475,7 @@ kernel void fit_quads_per_cluster(
         uint32_t l_min_y = 0xFFFFFFFFu;
         uint32_t l_max_y = 0u;
 
-        for (uint32_t k = 0u; k < 4u; ++k) {
+        for (uint32_t k = 0u; k < k_iters_p1; ++k) {
             uint32_t i = tid + k * 256u;
             if (i < N) {
                 uint32_t ep_idx = sort_vals_a[span.start + i];
@@ -476,15 +493,18 @@ kernel void fit_quads_per_cluster(
             }
         }
 
-        const uint32_t min_x2 = s4_tg_min_u256(l_min_x, sg_id, lane_id, s_sg_u);
-        const uint32_t max_x2 = s4_tg_max_u256(l_max_x, sg_id, lane_id, s_sg_u);
-        const uint32_t min_y2 = s4_tg_min_u256(l_min_y, sg_id, lane_id, s_sg_u);
-        const uint32_t max_y2 = s4_tg_max_u256(l_max_y, sg_id, lane_id, s_sg_u);
+        // Fused 4-way bbox reduction (2 barriers instead of 12).
+        const uint4 bb = s4_tg_bbox_u256(l_min_x, l_max_x, l_min_y, l_max_y, sg_id, lane_id, s_sg_u4, s_bbox_out);
+        const uint32_t min_x2 = bb.x;
+        const uint32_t max_x2 = bb.y;
+        const uint32_t min_y2 = bb.z;
+        const uint32_t max_y2 = bb.w;
 
+        // Exact 2x-coord AABB lower bound: 4*area_work >= 4*0.95*min_side^2 = 3.8*min_side^2.
         const float dx_bb = float(max_x2 - min_x2);
         const float dy_bb = float(max_y2 - min_y2);
         const float min_side_w = max(params.min_side_length, 2.0f);
-        if (dx_bb < 4.0f || dy_bb < 4.0f || (dx_bb * dy_bb) < (min_side_w * min_side_w)) {
+        if (dx_bb < 4.0f || dy_bb < 4.0f || (dx_bb * dy_bb) < (3.8f * min_side_w * min_side_w)) {
             return;
         }
 
@@ -494,27 +514,75 @@ kernel void fit_quads_per_cluster(
         cy_w = 0.25f * float(min_y2 + max_y2) + 0.5f;
 
         float local_dot = 0.0f;
-        for (uint32_t k = 0u; k < 4u; ++k) {
+        for (uint32_t k = 0u; k < k_iters_p1; ++k) {
             uint32_t i = tid + k * 256u;
             if (i < N) {
                 float dx2 = float(r_x2[k]) - cx2;
                 float dy2 = float(r_y2[k]) - cy2;
                 local_dot += dx2 * float(r_gx[k]) + dy2 * float(r_gy[k]);
-                s_buf[i] = s4_pseudo_angle(dx2, dy2);
-                s_xy[i]  = (uint32_t(r_y2[k]) << 16u) | uint32_t(r_x2[k]);
-            } else if (i < M) {
-                s_buf[i] = 1e30f;
-                s_xy[i]  = 0xFFFFFFFFu;
             }
         }
 
-        const float total_dot = s4_tg_sum_f256(local_dot, sg_id, lane_id, s_sg_f);
+        const float total_dot = s4_tg_sum_f256(local_dot, sg_id, lane_id, s_sg_f, s_dot_out);
         reversed_border = (total_dot < 0.0f);
 
-        // Parallel Bitonic Sort with deterministic (theta, xy) tie-breaking.
+        // Early reject wrong-polarity clusters BEFORE pseudo-angle & bitonic sort!
+        if (pol_mask != 0u && ((pol_mask & (reversed_border ? 2u : 1u)) == 0u)) {
+            return;
+        }
+
+        // Hybrid SIMD-register + SRAM Parallel Bitonic Sort with deterministic (theta, xy) tie-break.
+        // For N <= 256 (~75% of clusters), compute pseudo-angle and run k <= 32 sort directly in
+        // registers with zero pre-sort SRAM round-trip!
+        const uint32_t num_b32 = M >> 5u;
+        if (N <= 256u) {
+            if (sg_id < num_b32) {
+                float    t  = 1e30f;
+                uint32_t xy = 0xFFFFFFFFu;
+                if (tid < N) {
+                    float dx2 = float(r_x2[0]) - cx2;
+                    float dy2 = float(r_y2[0]) - cy2;
+                    t  = s4_pseudo_angle(dx2, dy2);
+                    xy = (uint32_t(r_y2[0]) << 16u) | uint32_t(r_x2[0]);
+                }
+                bool final_asc = (M == 32u) ? true : ((sg_id & 1u) == 0u);
+                s4_simd_bitonic_sort32(t, xy, lane_id, final_asc);
+                s_xy[tid] = xy;
+                if (M > 32u) {
+                    s_buf[tid] = t;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                uint32_t i = tid + k * 256u;
+                if (i < N) {
+                    float dx2 = float(r_x2[k]) - cx2;
+                    float dy2 = float(r_y2[k]) - cy2;
+                    s_buf[i] = s4_pseudo_angle(dx2, dy2);
+                    s_xy[i]  = (uint32_t(r_y2[k]) << 16u) | uint32_t(r_x2[k]);
+                } else if (i < M) {
+                    s_buf[i] = 1e30f;
+                    s_xy[i]  = 0xFFFFFFFFu;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint32_t b = sg_id; b < num_b32; b += 8u) {
+                uint32_t idx = (b << 5u) + lane_id;
+                float    t   = s_buf[idx];
+                uint32_t xy  = s_xy[idx];
+                bool final_asc = ((b & 1u) == 0u);
+                s4_simd_bitonic_sort32(t, xy, lane_id, final_asc);
+                s_buf[idx] = t;
+                s_xy[idx]  = xy;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
         const uint32_t half_M = M >> 1u;
-        for (uint32_t k = 2u; k <= M; k <<= 1u) {
-            for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+        for (uint32_t k = 64u; k <= M; k <<= 1u) {
+            for (uint32_t j = k >> 1u; j >= 32u; j >>= 1u) {
                 uint32_t low_mask = j - 1u;
                 for (uint32_t p = tid; p < half_M; p += 256u) {
                     uint32_t i0 = ((p & ~low_mask) << 1u) | (p & low_mask);
@@ -535,10 +603,21 @@ kernel void fit_quads_per_cluster(
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+
+            // Final j = 16, 8, 4, 2, 1 merge inside each 32-element SIMD block in registers!
+            for (uint32_t b = sg_id; b < num_b32; b += 8u) {
+                uint32_t base = b << 5u;
+                bool asc = ((base & k) == 0u);
+                float    t  = s_buf[base + lane_id];
+                uint32_t xy = s_xy[base + lane_id];
+                s4_simd_bitonic_merge32(t, xy, lane_id, asc);
+                s_buf[base + lane_id] = t;
+                s_xy[base + lane_id]  = xy;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     } else {
-        // Large cluster (span.count > 1024): scan all points for exact bbox, then
-        // bucket into 1024 uniform angular bins with commutative atomic_min.
+        // Large cluster (span.count > 1024): exact bbox + 1024-bin order-independent centroids.
         uint32_t l_min_x = 0xFFFFFFFFu;
         uint32_t l_max_x = 0u;
         uint32_t l_min_y = 0xFFFFFFFFu;
@@ -552,15 +631,16 @@ kernel void fit_quads_per_cluster(
             l_max_y = max(l_max_y, uint32_t(ep.y2));
         }
 
-        const uint32_t min_x2 = s4_tg_min_u256(l_min_x, sg_id, lane_id, s_sg_u);
-        const uint32_t max_x2 = s4_tg_max_u256(l_max_x, sg_id, lane_id, s_sg_u);
-        const uint32_t min_y2 = s4_tg_min_u256(l_min_y, sg_id, lane_id, s_sg_u);
-        const uint32_t max_y2 = s4_tg_max_u256(l_max_y, sg_id, lane_id, s_sg_u);
+        const uint4 bb = s4_tg_bbox_u256(l_min_x, l_max_x, l_min_y, l_max_y, sg_id, lane_id, s_sg_u4, s_bbox_out);
+        const uint32_t min_x2 = bb.x;
+        const uint32_t max_x2 = bb.y;
+        const uint32_t min_y2 = bb.z;
+        const uint32_t max_y2 = bb.w;
 
         const float dx_bb = float(max_x2 - min_x2);
         const float dy_bb = float(max_y2 - min_y2);
         const float min_side_w = max(params.min_side_length, 2.0f);
-        if (dx_bb < 4.0f || dy_bb < 4.0f || (dx_bb * dy_bb) < (min_side_w * min_side_w)) {
+        if (dx_bb < 4.0f || dy_bb < 4.0f || (dx_bb * dy_bb) < (3.8f * min_side_w * min_side_w)) {
             return;
         }
 
@@ -569,9 +649,6 @@ kernel void fit_quads_per_cluster(
         cx_w = 0.25f * float(min_x2 + max_x2) + 0.5f;
         cy_w = 0.25f * float(min_y2 + max_y2) + 0.5f;
 
-        // Large cluster (span.count > 1024): accumulate exact order-independent per-bin
-        // centroids (sum_dx2, sum_dy2, count) into 1024 uniform angular bins — zero top-left bias!
-        // Reuses s_xy (sum_dx2), s_buf (sum_dy2), and s_raw_moments[0..1023] (count) in Phase 1/2.
         threadgroup atomic_uint* s_bin_x = reinterpret_cast<threadgroup atomic_uint*>(s_xy);
         threadgroup atomic_uint* s_bin_y = reinterpret_cast<threadgroup atomic_uint*>(s_buf);
         threadgroup atomic_uint* s_bin_c = reinterpret_cast<threadgroup atomic_uint*>(s_raw_moments);
@@ -592,8 +669,6 @@ kernel void fit_quads_per_cluster(
             float dy2 = float(ep.y2) - cy2;
             local_dot += dx2 * float(ep.gx) + dy2 * float(ep.gy);
 
-            // atan2(dy2, dx2) + pi spans [0, 2*pi] from West -> North -> East -> South -> West
-            // (exact same positive y-down cross-product winding as s4_pseudo_angle).
             float ang = atan2(dy2, dx2) + 3.14159265f;
             uint32_t bin = uint32_t(clamp(int(ang * (1024.0f / 6.28318531f)), 0, 1023));
             atomic_fetch_add_explicit(&s_bin_x[bin], uint32_t(ep.x2) - min_x2, memory_order_relaxed);
@@ -601,11 +676,13 @@ kernel void fit_quads_per_cluster(
             atomic_fetch_add_explicit(&s_bin_c[bin], 1u, memory_order_relaxed);
         }
 
-        const float total_dot = s4_tg_sum_f256(local_dot, sg_id, lane_id, s_sg_f);
+        const float total_dot = s4_tg_sum_f256(local_dot, sg_id, lane_id, s_sg_f, s_dot_out);
         reversed_border = (total_dot < 0.0f);
 
-        // Compact non-empty bins in strictly ascending angular bin order (4 contiguous bins/thread),
-        // storing rounded unbiased per-bin centroid (mean_y2 << 16) | mean_x2.
+        if (pol_mask != 0u && ((pol_mask & (reversed_border ? 2u : 1u)) == 0u)) {
+            return;
+        }
+
         uint32_t r_bin[4];
         uint32_t cnt = 0u;
         const uint32_t bin_base = tid * 4u;
@@ -638,205 +715,312 @@ kernel void fit_quads_per_cluster(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3: Centroid-Centered FP32 Blocked Cumulative Moments (4 pts/block)
+    // Phase 3: Fused 5-Way Centroid-Centered FP32 Cumulative Moments (2 barriers!)
+    //          Uses exact 1-point prefix sums when N <= 256 (~75% of clusters ->
+    //          O(1) 5-load query with zero loop), and 4-point blocked sums for N > 256.
     // -------------------------------------------------------------------------
+    const bool exact_prefix = (N <= 256u);
     float b_mx = 0.0f, b_my = 0.0f, b_mxx = 0.0f, b_myy = 0.0f, b_mxy = 0.0f;
-    const uint32_t p_base = tid * 4u;
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        uint32_t pi = p_base + r;
-        if (pi < N) {
-            uint32_t xy = s_xy[pi];
+    if (exact_prefix) {
+        if (tid < N) {
+            uint32_t xy = s_xy[tid];
             float dx = (0.5f * float(xy & 0xFFFFu) + 0.5f) - cx_w;
             float dy = (0.5f * float(xy >> 16u)    + 0.5f) - cy_w;
-            b_mx  += dx;
-            b_my  += dy;
-            b_mxx += dx * dx;
-            b_myy += dy * dy;
-            b_mxy += dx * dy;
+            b_mx  = dx;
+            b_my  = dy;
+            b_mxx = dx * dx;
+            b_myy = dy * dy;
+            b_mxy = dx * dy;
+        }
+    } else {
+        const uint32_t p_base = tid * 4u;
+        if (p_base < N) {
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                uint32_t pi = p_base + r;
+                if (pi < N) {
+                    uint32_t xy = s_xy[pi];
+                    float dx = (0.5f * float(xy & 0xFFFFu) + 0.5f) - cx_w;
+                    float dy = (0.5f * float(xy >> 16u)    + 0.5f) - cy_w;
+                    b_mx  += dx;
+                    b_my  += dy;
+                    b_mxx += dx * dx;
+                    b_myy += dy * dy;
+                    b_mxy += dx * dy;
+                }
+            }
         }
     }
 
-    s_mx[tid]  = s4_tg_inclusive_scan_f256(b_mx,  sg_id, lane_id, s_sg_f);
-    s_my[tid]  = s4_tg_inclusive_scan_f256(b_my,  sg_id, lane_id, s_sg_f);
-    s_mxx[tid] = s4_tg_inclusive_scan_f256(b_mxx, sg_id, lane_id, s_sg_f);
-    s_myy[tid] = s4_tg_inclusive_scan_f256(b_myy, sg_id, lane_id, s_sg_f);
-    s_mxy[tid] = s4_tg_inclusive_scan_f256(b_mxy, sg_id, lane_id, s_sg_f);
+    const float i_mx  = simd_prefix_inclusive_sum(b_mx);
+    const float i_my  = simd_prefix_inclusive_sum(b_my);
+    const float i_mxx = simd_prefix_inclusive_sum(b_mxx);
+    const float i_myy = simd_prefix_inclusive_sum(b_myy);
+    const float i_mxy = simd_prefix_inclusive_sum(b_mxy);
+
+    const float t_mx  = simd_sum(b_mx);
+    const float t_my  = simd_sum(b_my);
+    const float t_mxx = simd_sum(b_mxx);
+    const float t_myy = simd_sum(b_myy);
+    const float t_mxy = simd_sum(b_mxy);
+
+    // 5 * 8 = 40 floats fit cleanly inside s_scratch[0..39] (224 B total)!
+    if (lane_id == 0u) {
+        s_sg_f[0u  + sg_id] = t_mx;
+        s_sg_f[8u  + sg_id] = t_my;
+        s_sg_f[16u + sg_id] = t_mxx;
+        s_sg_f[24u + sg_id] = t_myy;
+        s_sg_f[32u + sg_id] = t_mxy;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        const bool l8 = (lane_id < 8u);
+        float ex0 = simd_prefix_exclusive_sum(l8 ? s_sg_f[0u  + lane_id] : 0.0f);
+        float ex1 = simd_prefix_exclusive_sum(l8 ? s_sg_f[8u  + lane_id] : 0.0f);
+        float ex2 = simd_prefix_exclusive_sum(l8 ? s_sg_f[16u + lane_id] : 0.0f);
+        float ex3 = simd_prefix_exclusive_sum(l8 ? s_sg_f[24u + lane_id] : 0.0f);
+        float ex4 = simd_prefix_exclusive_sum(l8 ? s_sg_f[32u + lane_id] : 0.0f);
+        if (l8) {
+            s_sg_f[0u  + lane_id] = ex0;
+            s_sg_f[8u  + lane_id] = ex1;
+            s_sg_f[16u + lane_id] = ex2;
+            s_sg_f[24u + lane_id] = ex3;
+            s_sg_f[32u + lane_id] = ex4;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    s_mx[tid]  = i_mx  + s_sg_f[0u  + sg_id];
+    s_my[tid]  = i_my  + s_sg_f[8u  + sg_id];
+    s_mxx[tid] = i_mxx + s_sg_f[16u + sg_id];
+    s_myy[tid] = i_myy + s_sg_f[24u + sg_id];
+    s_mxy[tid] = i_mxy + s_sg_f[32u + sg_id];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // -------------------------------------------------------------------------
-    // Phase 4: Corner Error Curve, [0.25, 0.5, 0.25] Smoothing, Top-K Local Maxima
+    // Phase 4: Corner Error Curve, Fused Binomial Smoothing, Top-K Local Maxima
     // -------------------------------------------------------------------------
-    for (uint32_t k = 0u; k < 4u; ++k) {
+    const uint32_t k_iters = exact_prefix ? 1u : 4u;
+    for (uint32_t k = 0u; k < k_iters; ++k) {
         uint32_t i = tid + k * 256u;
         if (i < N) {
             uint32_t i0 = (i + N - ksz) % N;
             uint32_t i1 = (i + ksz) % N;
             float err = 0.0f, mse = 0.0f;
-            s4_fit_line(i0, i1, N, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
+            s4_fit_line(i0, i1, N, exact_prefix, cx_w, cy_w, s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
                         false, err, mse);
             s_buf[i] = err;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Two passes of [0.25, 0.5, 0.25] smoothing (binomial sigma = 1.0 matching AprilTag 3)
+    // Single-pass 5-tap binomial filter [1/16, 4/16, 6/16, 4/16, 1/16] — algebraically
+    // identical to 2 passes of [0.25, 0.5, 0.25], cutting 2 barriers and 50% of SRAM traffic!
     float r_sm[4];
-    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            uint32_t i = tid + k * 256u;
-            if (i < N) {
-                uint32_t prev = (i == 0u) ? (N - 1u) : (i - 1u);
-                uint32_t next = (i + 1u == N) ? 0u : (i + 1u);
-                r_sm[k] = 0.25f * s_buf[prev] + 0.5f * s_buf[i] + 0.25f * s_buf[next];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            uint32_t i = tid + k * 256u;
-            if (i < N) {
-                s_buf[i] = r_sm[k];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // Identify strict local maxima into registers.
-    float r_max_val[4];
-    for (uint32_t k = 0u; k < 4u; ++k) {
+    for (uint32_t k = 0u; k < k_iters; ++k) {
         uint32_t i = tid + k * 256u;
         if (i < N) {
-            uint32_t prev = (i == 0u) ? (N - 1u) : (i - 1u);
-            uint32_t next = (i + 1u == N) ? 0u : (i + 1u);
-            float e = s_buf[i];
-            r_max_val[k] = (e > s_buf[prev] && e > s_buf[next]) ? e : -1.0f;
-        } else {
-            r_max_val[k] = -1.0f;
+            uint32_t p1 = (i == 0u) ? (N - 1u) : (i - 1u);
+            uint32_t p2 = (p1 == 0u) ? (N - 1u) : (p1 - 1u);
+            uint32_t n1 = (i + 1u == N) ? 0u : (i + 1u);
+            uint32_t n2 = (n1 + 1u == N) ? 0u : (n1 + 1u);
+            r_sm[k] = 0.0625f * (s_buf[p2] + s_buf[n2]) +
+                      0.25f   * (s_buf[p1] + s_buf[n1]) +
+                      0.375f  *  s_buf[i];
         }
     }
-
-    // Parallel top-K argmax selection (K <= min(max_nmaxima, 10)).
-    const uint32_t max_k = clamp(params.max_nmaxima, 4u, 10u);
-    if (tid == 0u) {
-        s_num_maxima = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint32_t k = 0u; k < k_iters; ++k) {
+        uint32_t i = tid + k * 256u;
+        if (i < N) {
+            s_buf[i] = r_sm[k];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint32_t m = 0u; m < max_k; ++m) {
-        float best_v = -1.0f;
-        uint32_t best_i = 0xFFFFFFFFu;
-        uint32_t best_k = 4u;
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            if (r_max_val[k] > best_v) {
-                best_v = r_max_val[k];
-                best_i = tid + k * 256u;
-                best_k = k;
+    // Identify strict peaks AND 2-point symmetric plateau peaks (fixes 45-deg diamond
+    // clusters where symmetric binning produces err[p] == err[p+1] > neighbors!).
+    float    my_mv[4];
+    uint32_t my_mi[4];
+    uint32_t my_mc = 0u;
+    for (uint32_t k = 0u; k < k_iters; ++k) {
+        uint32_t i = tid + k * 256u;
+        if (i < N) {
+            uint32_t prev  = (i == 0u) ? (N - 1u) : (i - 1u);
+            uint32_t next  = (i + 1u == N) ? 0u : (i + 1u);
+            uint32_t next2 = (next + 1u == N) ? 0u : (next + 1u);
+            float e = s_buf[i];
+            bool is_max = (e > s_buf[prev] && e > s_buf[next]) ||
+                          (e > s_buf[prev] && e == s_buf[next] && e > s_buf[next2]);
+            if (is_max) {
+                my_mv[my_mc] = e;
+                my_mi[my_mc] = i;
+                my_mc++;
             }
         }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // SIMD-group max reduction
-        float sg_max_v = simd_max(best_v);
-        uint32_t cand_i = (best_v == sg_max_v && best_v >= 0.0f) ? best_i : 0xFFFFFFFFu;
-        uint32_t sg_best_i = simd_min(cand_i);
-        if (lane_id == 0u) {
-            s_sg_f[sg_id] = sg_max_v;
-            s_sg_u[sg_id] = sg_best_i;
+    // Compact all local maxima (at most N/2 <= 512) into s_buf[0..511] (vals) and s_buf[512..1023] (idxs).
+    // Replaces 10 serial TG argmax passes (30 barriers) with 1 scan + 1-SG top-K selection (2 barriers)!
+    uint32_t total_max = 0u;
+    const uint32_t max_off = s4_tg_exclusive_scan_u256(
+        my_mc, sg_id, lane_id, s_sg_u, s_num_maxima, total_max);
+    if (total_max < 4u) {
+        return;
+    }
+
+    threadgroup float*    s_mval = s_buf;
+    threadgroup uint32_t* s_midx = reinterpret_cast<threadgroup uint32_t*>(s_buf + 512);
+    for (uint32_t c = 0u; c < my_mc; ++c) {
+        uint32_t pos = max_off + c;
+        if (pos < 512u) {
+            s_mval[pos] = my_mv[c];
+            s_midx[pos] = my_mi[c];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (sg_id == 0u) {
-            float x = (lane_id < 8u) ? s_sg_f[lane_id] : -1.0f;
-            uint32_t xi = (lane_id < 8u) ? s_sg_u[lane_id] : 0xFFFFFFFFu;
-            float g_max_v = simd_max(x);
-            uint32_t g_cand = (x == g_max_v && g_max_v >= 0.0f) ? xi : 0xFFFFFFFFu;
-            uint32_t g_best_i = simd_min(g_cand);
-            if (lane_id == 0u) {
-                s_sg_f[0] = g_max_v;
-                s_sg_u[0] = g_best_i;
-                if (g_max_v >= 0.0f && g_best_i < N) {
-                    s_maxima[m] = uint16_t(g_best_i);
-                    s_num_maxima = m + 1u;
+    const uint32_t clamped_max = min(total_max, 512u);
+    const uint32_t max_k = clamp(params.max_nmaxima, 4u, 10u);
+
+    // Single SIMDgroup (sg_id == 0) selects top-K maxima with ZERO threadgroup barriers!
+    if (sg_id == 0u) {
+        uint32_t K_sel = min(clamped_max, max_k);
+        if (clamped_max <= max_k) {
+            if (lane_id < clamped_max) {
+                s_maxima[lane_id] = uint16_t(s_midx[lane_id]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        } else if (clamped_max <= 32u) {
+            // Register-only fast path: 1 peak per lane, zero SRAM traffic or barriers inside loop!
+            float    bv = (lane_id < clamped_max) ? s_mval[lane_id] : -1.0f;
+            uint32_t bi = (lane_id < clamped_max) ? s_midx[lane_id] : 0xFFFFFFFFu;
+            for (uint32_t m = 0u; m < K_sel; ++m) {
+                float gmax = simd_max(bv);
+                uint32_t cand_i = (bv == gmax && bv >= 0.0f) ? bi : 0xFFFFFFFFu;
+                uint32_t best_i = simd_min(cand_i);
+                if (bi == best_i) {
+                    bv = -1.0f;
+                }
+                if (lane_id == 0u) {
+                    s_maxima[m] = uint16_t(best_i);
+                }
+            }
+        } else {
+            for (uint32_t m = 0u; m < K_sel; ++m) {
+                float    bv = -1.0f;
+                uint32_t bi = 0xFFFFFFFFu;
+                uint32_t bj = 0xFFFFFFFFu;
+                for (uint32_t j = lane_id; j < clamped_max; j += 32u) {
+                    float v = s_mval[j];
+                    if (v > bv) {
+                        bv = v;
+                        bi = s_midx[j];
+                        bj = j;
+                    }
+                }
+                float gmax = simd_max(bv);
+                uint32_t cand_i = (bv == gmax && bv >= 0.0f) ? bi : 0xFFFFFFFFu;
+                uint32_t best_i = simd_min(cand_i);
+                if (bv == gmax && bi == best_i && bj < clamped_max) {
+                    s_mval[bj] = -1.0f;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane_id == 0u) {
+                    s_maxima[m] = uint16_t(best_i);
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (s_sg_f[0] < 0.0f) {
-            break;
+        // Sort the K <= 10 corner maxima into ascending perimeter index order.
+        if (lane_id == 0u) {
+            for (uint32_t i = 1u; i < K_sel; ++i) {
+                uint16_t key = s_maxima[i];
+                int j = int(i) - 1;
+                while (j >= 0 && s_maxima[j] > key) {
+                    s_maxima[j + 1] = s_maxima[j];
+                    j--;
+                }
+                s_maxima[j + 1] = key;
+            }
+            s_num_maxima = K_sel;
         }
-        if (best_k < 4u && best_i == s_sg_u[0]) {
-            r_max_val[best_k] = -1.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint32_t K = s_num_maxima;
     if (K < 4u) {
         return;
     }
 
-    // Sort the K <= 10 corner maxima into ascending perimeter index order.
-    if (tid == 0u) {
-        for (uint32_t i = 1u; i < K; ++i) {
-            uint16_t key = s_maxima[i];
-            int j = int(i) - 1;
-            while (j >= 0 && s_maxima[j] > key) {
-                s_maxima[j + 1] = s_maxima[j];
-                j--;
+    // -------------------------------------------------------------------------
+    // Phase 5a: Precompute ALL K*(K-1) <= 90 Directed Edge Fits ONCE in Parallel
+    //           (Replaces 840 redundant line fits across 210 tuples -> 9.3x less ALU!)
+    //           Reuses s_buf[0..299] (1,200 B).
+    // -------------------------------------------------------------------------
+    threadgroup float* s_pair_err = s_buf;
+    threadgroup float* s_pair_nx  = s_buf + 100;
+    threadgroup float* s_pair_ny  = s_buf + 200;
+
+    const uint32_t KK = K * K;
+    if (tid < KK) {
+        uint32_t a = tid / K;
+        uint32_t b = tid - a * K;
+        if (a != b) {
+            float e_err = 0.0f, e_mse = 0.0f;
+            float4 line = s4_fit_line(
+                uint32_t(s_maxima[a]), uint32_t(s_maxima[b]), N, exact_prefix, cx_w, cy_w,
+                s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
+                true, e_err, e_mse);
+            if (e_mse <= params.max_line_fit_mse && (line.z != 0.0f || line.w != 0.0f)) {
+                s_pair_err[tid] = e_err;
+                s_pair_nx[tid]  = line.z;
+                s_pair_ny[tid]  = line.w;
+            } else {
+                s_pair_err[tid] = -1.0f;
             }
-            s_maxima[j + 1] = key;
+        } else {
+            s_pair_err[tid] = -1.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // -------------------------------------------------------------------------
-    // Phase 5: Parallel C(K, 4) <= 210 Tuple Evaluation (1 thread per tuple)
+    // Phase 5b: Parallel C(K, 4) <= 210 Tuple Evaluation (4 table lookups + 4 dots!)
     // -------------------------------------------------------------------------
     const uint32_t total_tuples = (K * (K - 1u) * (K - 2u) * (K - 3u)) / 24u;
     float my_err = 1e30f;
-    float4 my_lines[4];
 
     if (tid < total_tuples) {
         uint32_t m0, m1, m2, m3;
         s4_decode_comb4(tid, K, m0, m1, m2, m3);
 
-        uint32_t idx[4] = {
-            uint32_t(s_maxima[m0]),
-            uint32_t(s_maxima[m1]),
-            uint32_t(s_maxima[m2]),
-            uint32_t(s_maxima[m3])
-        };
+        uint32_t e0 = m0 * K + m1;
+        uint32_t e1 = m1 * K + m2;
+        uint32_t e2 = m2 * K + m3;
+        uint32_t e3 = m3 * K + m0;
 
-        float err_sum = 0.0f;
-        bool ok = true;
+        float r0 = s_pair_err[e0];
+        float r1 = s_pair_err[e1];
+        float r2 = s_pair_err[e2];
+        float r3 = s_pair_err[e3];
 
-        for (uint32_t e = 0u; e < 4u; ++e) {
-            float e_err = 0.0f, e_mse = 0.0f;
-            my_lines[e] = s4_fit_line(
-                idx[e], idx[(e + 1u) & 3u], N, cx_w, cy_w,
-                s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
-                true, e_err, e_mse);
-            if (e_mse > params.max_line_fit_mse ||
-                (my_lines[e].z == 0.0f && my_lines[e].w == 0.0f)) {
-                ok = false;
-                break;
-            }
-            err_sum += e_err;
-        }
+        if (r0 >= 0.0f && r1 >= 0.0f && r2 >= 0.0f && r3 >= 0.0f) {
+            float nx0 = s_pair_nx[e0], ny0 = s_pair_ny[e0];
+            float nx1 = s_pair_nx[e1], ny1 = s_pair_ny[e1];
+            float nx2 = s_pair_nx[e2], ny2 = s_pair_ny[e2];
+            float nx3 = s_pair_nx[e3], ny3 = s_pair_ny[e3];
 
-        if (ok) {
-            // Check all 4 adjacent edge normal angles against cos_critical_rad.
-            for (uint32_t e = 0u; e < 4u; ++e) {
-                uint32_t en = (e + 1u) & 3u;
-                float d = my_lines[e].z * my_lines[en].z + my_lines[e].w * my_lines[en].w;
-                if (fabs(d) > params.cos_critical_rad) {
-                    ok = false;
-                    break;
+            float max_c = params.cos_critical_rad;
+            if (fabs(nx0 * nx1 + ny0 * ny1) <= max_c &&
+                fabs(nx1 * nx2 + ny1 * ny2) <= max_c &&
+                fabs(nx2 * nx3 + ny2 * ny3) <= max_c &&
+                fabs(nx3 * nx0 + ny3 * ny0) <= max_c) {
+                float err_sum = r0 + r1 + r2 + r3;
+                if ((err_sum / float(N)) < params.max_line_fit_mse) {
+                    my_err = err_sum;
                 }
             }
-        }
-
-        if (ok && (err_sum / float(N)) < params.max_line_fit_mse) {
-            my_err = err_sum;
         }
     }
 
@@ -850,51 +1034,54 @@ kernel void fit_quads_per_cluster(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg_id == 0u) {
-        float x = (lane_id < 8u) ? s_sg_f[lane_id] : 1e30f;
-        uint32_t xt = (lane_id < 8u) ? s_sg_u[lane_id] : 0xFFFFFFFFu;
-        float g_min_e = simd_min(x);
-        uint32_t g_cand = (x == g_min_e && g_min_e < 1e29f) ? xt : 0xFFFFFFFFu;
-        uint32_t g_best_t = simd_min(g_cand);
-        if (lane_id == 0u) {
-            s_sg_f[0] = g_min_e;
-            s_sg_u[0] = g_best_t;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float best_err = s_sg_f[0];
-    const uint32_t best_tid = s_sg_u[0];
-    if (best_err >= 1e29f || best_tid >= total_tuples) {
-        return;
-    }
-
-    // -------------------------------------------------------------------------
-    // Phase 6: Parallel 4-Line Intersection, Geometric Validation, Scaling & Append
-    // Winning thread publishes its already-fitted 4 lines (zero re-fitting!),
-    // then lanes 0..3 of SIMDgroup 0 intersect & validate all 4 corners in parallel.
-    // -------------------------------------------------------------------------
-    if (tid == best_tid) {
-        s_best_lines[0] = my_lines[0];
-        s_best_lines[1] = my_lines[1];
-        s_best_lines[2] = my_lines[2];
-        s_best_lines[3] = my_lines[3];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     if (sg_id != 0u) {
         return;
     }
+
+    float x = (lane_id < 8u) ? s_sg_f[lane_id] : 1e30f;
+    uint32_t xt = (lane_id < 8u) ? s_sg_u[lane_id] : 0xFFFFFFFFu;
+    float g_min_e = simd_min(x);
+    uint32_t g_cand = (x == g_min_e && g_min_e < 1e29f) ? xt : 0xFFFFFFFFu;
+    uint32_t best_tid = simd_min(g_cand);
+
+    if (g_min_e >= 1e29f || best_tid >= total_tuples) {
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 6: Parallel 4-Lane Winning Line Refit, Intersection & Validation
+    //          (Zero extra TG barriers — all in SIMDgroup 0 registers!)
+    // -------------------------------------------------------------------------
+    uint32_t bm0, bm1, bm2, bm3;
+    s4_decode_comb4(best_tid, K, bm0, bm1, bm2, bm3);
+    uint32_t bidx[4] = {
+        uint32_t(s_maxima[bm0]),
+        uint32_t(s_maxima[bm1]),
+        uint32_t(s_maxima[bm2]),
+        uint32_t(s_maxima[bm3])
+    };
+
+    float4 le = float4(0.0f);
+    if (lane_id < 4u) {
+        float dummy_e = 0.0f, dummy_m = 0.0f;
+        le = s4_fit_line(
+            bidx[lane_id], bidx[(lane_id + 1u) & 3u], N, exact_prefix, cx_w, cy_w,
+            s_xy, s_mx, s_my, s_mxx, s_myy, s_mxy,
+            true, dummy_e, dummy_m);
+    }
+
+    const uint16_t next_lane = uint16_t((lane_id + 1u) & 3u);
+    const float4 len = float4(
+        simd_shuffle(le.x, next_lane),
+        simd_shuffle(le.y, next_lane),
+        simd_shuffle(le.z, next_lane),
+        simd_shuffle(le.w, next_lane));
 
     float my_px = 0.0f;
     float my_py = 0.0f;
     bool lane_ok = true;
 
     if (lane_id < 4u) {
-        uint32_t e  = lane_id;
-        uint32_t en = (e + 1u) & 3u;
-        float4 le  = s_best_lines[e];
-        float4 len = s_best_lines[en];
         float A00 =  le.w;
         float A01 = -len.w;
         float A10 = -le.z;
@@ -914,8 +1101,8 @@ kernel void fit_quads_per_cluster(
         }
     }
 
-    const float px1 = simd_shuffle(my_px, uint16_t((lane_id + 1u) & 3u));
-    const float py1 = simd_shuffle(my_py, uint16_t((lane_id + 1u) & 3u));
+    const float px1 = simd_shuffle(my_px, next_lane);
+    const float py1 = simd_shuffle(my_py, next_lane);
     const float px2 = simd_shuffle(my_px, uint16_t((lane_id + 2u) & 3u));
     const float py2 = simd_shuffle(my_py, uint16_t((lane_id + 2u) & 3u));
 
@@ -973,7 +1160,7 @@ kernel void fit_quads_per_cluster(
         q.corners[6]  = c3x * scale;
         q.corners[7]  = c3y * scale;
         q.area        = area_work * scale * scale;
-        q.line_mse    = best_err / float(N);
+        q.line_mse    = g_min_e / float(N);
         q.cluster_idx = tgid;
         q.flags       = GPU_APRILTAG_FLAG_VALID | (reversed_border ? GPU_APRILTAG_FLAG_REVERSED_BORDER : 0u);
         for (uint32_t c = 0u; c < 12u; ++c) {

@@ -367,6 +367,7 @@ static inline bool s6_is_8connected_3bit(
 // Rotate packed codeword by 90 degrees using GpuTagFamilyDesc::rot90_perm[].
 // Bit i = 0 is MSB (bit pos nbits - 1), i = nbits - 1 is LSB (bit pos 0).
 // Contract (docs/kernel_abi.md §4.3): new_bit[i] = old_bit[rot90_perm[i]].
+// Also used by stage_sparse_megakernel.metal in the shared Safe MSL library.
 static inline uint64_t s6_apply_rot90(
     uint64_t code,
     uint nbits,
@@ -415,10 +416,9 @@ kernel void decode_candidate_quads(
   threadgroup uint     s_gm_ok[2];
   threadgroup float    s_grid[S6_MAX_GRID_CELLS];
   threadgroup float    s_llr_rot[4][64]; // normalized soft bit LLRs for all 4 rotations
-  threadgroup uint     s_code_lo[2];
-  threadgroup uint     s_code_hi[2];
+  threadgroup uint     s_rot_lo[4][2];
+  threadgroup uint     s_rot_hi[4][2];
   threadgroup float    s_scores[2][4];   // [simd_gid][ws, wc, bs, bc]
-  threadgroup uint64_t s_rcodes[4];
   threadgroup float    s_margin;
   threadgroup uint     s_fam_continue;
   threadgroup float    s_sg_best_soft[2];
@@ -689,8 +689,8 @@ kernel void decode_candidate_quads(
     bc = simd_sum(bc);
 
     if (simd_lane == 0u) {
-      s_code_lo[simd_gid] = lo;
-      s_code_hi[simd_gid] = hi;
+      s_rot_lo[0][simd_gid] = lo;
+      s_rot_hi[0][simd_gid] = hi;
       s_scores[simd_gid][0] = ws;
       s_scores[simd_gid][1] = wc;
       s_scores[simd_gid][2] = bs;
@@ -699,22 +699,8 @@ kernel void decode_candidate_quads(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Precompute rotated soft LLR vectors for rotations 1, 2, 3 in parallel.
-    if (lid < nbits) {
-      uint p1 = uint(family_descs[fidx].rot90_perm[lid]);
-      s_llr_rot[1][lid] = s_llr_rot[0][p1];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lid < nbits) {
-      uint p1 = uint(family_descs[fidx].rot90_perm[lid]);
-      s_llr_rot[2][lid] = s_llr_rot[1][p1];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lid < nbits) {
-      uint p1 = uint(family_descs[fidx].rot90_perm[lid]);
-      s_llr_rot[3][lid] = s_llr_rot[2][p1];
-    }
-
+    // Gate on min_decision_margin BEFORE computing the 3 rotated LLR/codeword passes
+    // so non-tag clutter quads skip 3 barriers and all permutation loads immediately.
     if (lid == 0u) {
       float tot_ws = s_scores[0][0] + s_scores[1][0];
       float tot_wc = s_scores[0][1] + s_scores[1][1] + 1.0f;
@@ -722,29 +708,38 @@ kernel void decode_candidate_quads(
       float tot_bc = s_scores[0][3] + s_scores[1][3] + 1.0f;
       float margin = min(tot_ws / tot_wc, tot_bs / tot_bc);
       s_margin = margin;
-
       float min_margin = max(0.0f, params.min_decision_margin);
-      if (margin >= min_margin) {
-        uint64_t r0 = (uint64_t(s_code_hi[0] | s_code_hi[1]) << 32) |
-                       uint64_t(s_code_lo[0] | s_code_lo[1]);
-        device const uint8_t* perm = family_descs[fidx].rot90_perm;
-        uint64_t r1 = s6_apply_rot90(r0, nbits, perm);
-        uint64_t r2 = s6_apply_rot90(r1, nbits, perm);
-        uint64_t r3 = s6_apply_rot90(r2, nbits, perm);
-        s_rcodes[0] = r0;
-        s_rcodes[1] = r1;
-        s_rcodes[2] = r2;
-        s_rcodes[3] = r3;
-        s_fam_continue = 1u;
-      } else {
-        s_fam_continue = 0u;
-      }
+      s_fam_continue = (margin >= min_margin) ? 1u : 0u;
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (s_fam_continue == 0u) {
       continue;
+    }
+
+    // Parallel computation of rotated soft LLR vectors and bit-packed codewords
+    // for rotations 1, 2, 3 (caches rot90_perm[lid] once per thread; eliminates
+    // 3 serial s6_apply_rot90 loops in Thread 0).
+    const uint p1 = (lid < nbits) ? uint(family_descs[fidx].rot90_perm[lid]) : 0u;
+    const uint64_t bit_mask = (lid < nbits) ? (1ull << (nbits - 1u - lid)) : 0ull;
+
+    for (uint r = 1u; r < 4u; ++r) {
+      uint64_t rb = 0ull;
+      if (lid < nbits) {
+        float vr = s_llr_rot[r - 1u][p1];
+        s_llr_rot[r][lid] = vr;
+        if (vr > 0.0f) {
+          rb = bit_mask;
+        }
+      }
+      uint rlo = simd_or(uint(rb & 0xFFFFFFFFull));
+      uint rhi = simd_or(uint(rb >> 32));
+      if (simd_lane == 0u) {
+        s_rot_lo[r][simd_gid] = rlo;
+        s_rot_hi[r][simd_gid] = rhi;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // -----------------------------------------------------------------------
@@ -762,9 +757,15 @@ kernel void decode_candidate_quads(
     }
     shortlist_h = max(shortlist_h, max_h);
     const bool allow_3bit_cluster =
-        (params.allow_contiguous_3bit != 0u) && (fam_min_h >= 11u) && (max_corr >= 3u);
+        (params.allow_contiguous_3bit != 0u) && (fam_min_h >= 11u) && (max_corr >= 3u) &&
+        (s_margin >= max(30.0f, 1.8f * params.min_decision_margin));
 
-    uint64_t rcs[4] = { s_rcodes[0], s_rcodes[1], s_rcodes[2], s_rcodes[3] };
+    uint64_t rcs[4] = {
+      (uint64_t(s_rot_hi[0][0] | s_rot_hi[0][1]) << 32) | uint64_t(s_rot_lo[0][0] | s_rot_lo[0][1]),
+      (uint64_t(s_rot_hi[1][0] | s_rot_hi[1][1]) << 32) | uint64_t(s_rot_lo[1][0] | s_rot_lo[1][1]),
+      (uint64_t(s_rot_hi[2][0] | s_rot_hi[2][1]) << 32) | uint64_t(s_rot_lo[2][0] | s_rot_lo[2][1]),
+      (uint64_t(s_rot_hi[3][0] | s_rot_hi[3][1]) << 32) | uint64_t(s_rot_lo[3][0] | s_rot_lo[3][1])
+    };
     uint code_base = family_descs[fidx].code_offset;
 
     float best_soft = -1e30f;
@@ -804,7 +805,7 @@ kernel void decode_candidate_quads(
           float sb = (((ref >> (nbits - 1u - b)) & 1ull) != 0ull) ? 1.0f : -1.0f;
           soft += sb * s_llr_rot[r][b];
         }
-        if (is_3bit_gate && soft < 0.55f * float(nbits)) {
+        if (is_3bit_gate && soft < 0.68f * float(nbits)) {
           continue;
         }
 

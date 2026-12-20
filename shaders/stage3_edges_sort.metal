@@ -123,31 +123,29 @@ kernel void extract_boundary_edges(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Cooperatively load 18x18 = 324 pixels into threadgroup SRAM,
-    // gating neighbor tiles via s_nb_active so inactive tiles are treated as 127/invalid.
-    for (uint32_t i = tid; i < 324u; i += 256u) {
+    // Cooperatively load 17x18 = 306 halo pixels (row 17 is never accessed since dy <= 1),
+    // gating neighbor tiles via s_nb_active and skipping uf_parent/root_to_blob when th == 127.
+    for (uint32_t i = tid; i < 306u; i += 256u) {
         uint32_t hy = i / 18u;
         uint32_t hx = i - hy * 18u;
         int gx = ox + int(hx) - 1;
         int gy = oy + int(hy);
         uint32_t nb_dx = (hx == 0u) ? 0u : ((hx <= 16u) ? 1u : 2u);
         uint32_t nb_dy = (hy < 16u) ? 0u : 1u;
+        uint8_t  th  = 127u;
+        uint16_t bid = 0u;
         if (gx >= 0 && gx < W && gy >= 0 && gy < H && s_nb_active[nb_dy][nb_dx] != 0u) {
             uint32_t gidx = uint32_t(gy) * params.work_width + uint32_t(gx);
-            uint8_t th = thresh_img[gidx];
-            uint16_t bid = 0u;
+            th = thresh_img[gidx];
             if (th != 127u) {
                 uint32_t root = uf_parent[gidx];
                 if (root < total_pix) {
                     bid = root_to_blob[root];
                 }
             }
-            s_th[hy][hx] = th;
-            s_blob[hy][hx] = bid;
-        } else {
-            s_th[hy][hx] = 127u;
-            s_blob[hy][hx] = 0u;
         }
+        s_th[hy][hx]   = th;
+        s_blob[hy][hx] = bid;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -318,9 +316,9 @@ kernel void radix_sort_histogram(
     // Per-SIMD-group histogram (8 * 256 * 2 B = 4 KB) — zero atomics!
     threadgroup uint16_t s_sg_hist[8][256];
 
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        s_sg_hist[sg_id][k * 32u + lane_id] = 0u;
-    }
+    threadgroup ushort4* sg_hist4 = reinterpret_cast<threadgroup ushort4*>(s_sg_hist[sg_id]);
+    sg_hist4[lane_id]        = ushort4(0u);
+    sg_hist4[lane_id + 32u]  = ushort4(0u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint32_t lower_mask = (1u << lane_id) - 1u;
@@ -335,7 +333,9 @@ kernel void radix_sort_histogram(
         if (valid && ((eq_mask & lower_mask) == 0u)) {
             s_sg_hist[sg_id][d] += uint16_t(popcount(eq_mask));
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (item + 1u < S3_ITEMS_PER_THR) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -428,7 +428,6 @@ kernel void radix_sort_scan_buckets(
             radix_hist[row_base + b] = carry + excl;
         }
         carry += chunk_total;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (tid == 0u) {
@@ -489,7 +488,7 @@ kernel void radix_sort_scatter(
         return;
     }
 
-    // Total SRAM: 1 KB + 4 KB = 5 KB
+    // Total SRAM: 1 KB + 4 KB = 5 KB (direct L2 scatter with vectorized ushort4 zeroing).
     threadgroup uint32_t s_digit_base[256];
     threadgroup uint16_t s_sg_hist[8][256];
 
@@ -498,23 +497,28 @@ kernel void radix_sort_scatter(
 
     const uint32_t lower_mask = (1u << lane_id) - 1u;
     const uint32_t block_start = block_id * S3_BLOCK_ITEMS;
+    threadgroup ushort4* sg_hist4 = reinterpret_cast<threadgroup ushort4*>(s_sg_hist[sg_id]);
 
     for (uint32_t item = 0u; item < S3_ITEMS_PER_THR; ++item) {
-        // Zero this SIMD group's histogram row.
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            s_sg_hist[sg_id][k * 32u + lane_id] = 0u;
+        const uint32_t chunk_start = block_start + item * S3_TG_SIZE;
+        if (chunk_start >= edge_count) {
+            break;
         }
+
+        // Zero this SIMD group's histogram row using 2 vectorized ushort4 stores.
+        sg_hist4[lane_id]       = ushort4(0u);
+        sg_hist4[lane_id + 32u] = ushort4(0u);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint32_t idx = block_start + item * S3_TG_SIZE + tid;
-        bool valid = (idx < edge_count);
-        uint32_t key = valid ? keys_in[idx] : 0u;
-        uint32_t val = valid ? vals_in[idx] : 0u;
-        uint32_t d   = (key >> pass_shift) & 0xFFu;
+        const uint32_t idx = chunk_start + tid;
+        const bool valid = (idx < edge_count);
+        const uint32_t key = valid ? keys_in[idx] : 0u;
+        const uint32_t val = valid ? vals_in[idx] : 0u;
+        const uint32_t d   = (key >> pass_shift) & 0xFFu;
 
         // Stable rank within 32-lane SIMD group via 8-bit ballot match.
-        uint32_t eq_mask = s3_simd_match_digit8(valid, d);
-        uint32_t lane_rank = popcount(eq_mask & lower_mask);
+        const uint32_t eq_mask = s3_simd_match_digit8(valid, d);
+        const uint32_t lane_rank = popcount(eq_mask & lower_mask);
         if (valid && (lane_rank == 0u)) {
             s_sg_hist[sg_id][d] = uint16_t(popcount(eq_mask));
         }
@@ -522,6 +526,7 @@ kernel void radix_sort_scatter(
 
         // Exclusive prefix sum across the 8 SIMD groups for digit `tid`.
         uint32_t sg_prefix = 0u;
+        #pragma unroll
         for (uint32_t s = 0u; s < 8u; ++s) {
             uint32_t c = uint32_t(s_sg_hist[s][tid]);
             s_sg_hist[s][tid] = uint16_t(sg_prefix);
@@ -729,13 +734,14 @@ kernel void cluster_filter_and_compact(
     GpuClusterSpan local_spans[4];
     uint32_t       local_cnt = 0u;
 
+    const uint32_t min_cnt = max(params.min_cluster_pixels, 12u);
     for (uint32_t item = 0u; item < S3_ITEMS_PER_THR; ++item) {
         uint32_t rid = block_start + item * S3_TG_SIZE + tid;
         if (rid < total_runs) {
             uint32_t s = run_starts[rid];
             uint32_t e = run_starts[rid + 1u];
             uint32_t cnt = e - s;
-            if (cnt >= params.min_cluster_pixels && cnt <= params.max_cluster_pixels) {
+            if (cnt >= min_cnt && cnt <= params.max_cluster_pixels) {
                 GpuClusterSpan sp;
                 sp.start       = s;
                 sp.count       = cnt;
