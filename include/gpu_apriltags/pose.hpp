@@ -423,12 +423,21 @@ struct TagFieldEntry {
 class TagFieldLayout {
  public:
   void add_tag(int32_t tag_id, const SE3& T_field_tag, double tag_size_m) {
-    entries_[tag_id] = TagFieldEntry{tag_id, T_field_tag, tag_size_m};
+    auto it = std::lower_bound(
+        entries_.begin(), entries_.end(), tag_id,
+        [](const TagFieldEntry& e, int32_t id) { return e.tag_id < id; });
+    if (it != entries_.end() && it->tag_id == tag_id) {
+      *it = TagFieldEntry{tag_id, T_field_tag, tag_size_m};
+    } else {
+      entries_.insert(it, TagFieldEntry{tag_id, T_field_tag, tag_size_m});
+    }
   }
 
   const TagFieldEntry* find(int32_t tag_id) const noexcept {
-    auto it = entries_.find(tag_id);
-    return (it == entries_.end()) ? nullptr : &it->second;
+    auto it = std::lower_bound(
+        entries_.begin(), entries_.end(), tag_id,
+        [](const TagFieldEntry& e, int32_t id) { return e.tag_id < id; });
+    return (it != entries_.end() && it->tag_id == tag_id) ? &(*it) : nullptr;
   }
 
   bool empty() const noexcept { return entries_.empty(); }
@@ -436,7 +445,7 @@ class TagFieldLayout {
   void clear() { entries_.clear(); }
 
  private:
-  std::unordered_map<int32_t, TagFieldEntry> entries_;
+  std::vector<TagFieldEntry> entries_;  // Sorted by tag_id for cache-local lookup
 };
 
 // ============================================================================
@@ -533,19 +542,28 @@ struct GyroSample {
 // (unwrap-safe across +/-pi) and SO(3) SLERP for full orientation matrices.
 class GyroHistory {
  public:
-  explicit GyroHistory(size_t capacity = 512) : capacity_(std::max<size_t>(2, capacity)) {
-    samples_.reserve(capacity_);
-  }
+  explicit GyroHistory(size_t capacity = 512)
+      : capacity_(std::max<size_t>(2, capacity)), buf_(capacity_) {}
 
   void push(const GyroSample& sample);
   bool interpolate(double timestamp_s, GyroSample& out) const noexcept;
-  size_t size() const noexcept { return samples_.size(); }
-  bool empty() const noexcept { return samples_.empty(); }
-  void clear() { samples_.clear(); }
+  size_t size() const noexcept { return count_; }
+  bool empty() const noexcept { return count_ == 0; }
+  void clear() noexcept {
+    head_ = 0;
+    count_ = 0;
+  }
 
  private:
+  inline size_t ring_index(size_t logical_idx) const noexcept {
+    const size_t idx = head_ + logical_idx;
+    return (idx >= capacity_) ? (idx - capacity_) : idx;
+  }
+
   size_t capacity_ = 512;
-  std::vector<GyroSample> samples_;  // Kept sorted by timestamp_s
+  size_t head_ = 0;
+  size_t count_ = 0;
+  std::vector<GyroSample> buf_;  // True circular ring buffer, sorted by timestamp_s
 };
 
 enum class ImuPriorMode : uint32_t {
@@ -675,20 +693,34 @@ class CameraRig {
                   const CameraModel& camera,
                   const SE3& T_robot_cam,
                   const RollingShutterMotion& rs = {}) {
-    entries_[camera_id] = CameraRigEntry{camera_id, camera, T_robot_cam, rs};
+    for (size_t i = 0; i < ids_.size(); ++i) {
+      if (ids_[i] == camera_id) {
+        entries_[i] = CameraRigEntry{camera_id, camera, T_robot_cam, rs};
+        return;
+      }
+    }
+    ids_.push_back(camera_id);
+    entries_.push_back(CameraRigEntry{camera_id, camera, T_robot_cam, rs});
   }
 
   const CameraRigEntry* find(int32_t camera_id) const noexcept {
-    auto it = entries_.find(camera_id);
-    return (it == entries_.end()) ? nullptr : &it->second;
+    const size_t n = ids_.size();
+    for (size_t i = 0; i < n; ++i) {
+      if (ids_[i] == camera_id) return &entries_[i];
+    }
+    return nullptr;
   }
 
   bool empty() const noexcept { return entries_.empty(); }
   size_t size() const noexcept { return entries_.size(); }
-  void clear() { entries_.clear(); }
+  void clear() {
+    ids_.clear();
+    entries_.clear();
+  }
 
  private:
-  std::unordered_map<int32_t, CameraRigEntry> entries_;
+  std::vector<int32_t> ids_;
+  std::vector<CameraRigEntry> entries_;
 };
 
 struct MultiCameraOptions {

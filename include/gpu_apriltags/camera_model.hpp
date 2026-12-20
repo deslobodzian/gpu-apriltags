@@ -141,6 +141,91 @@ struct CameraModel {
     }
   }
 
+  // Model-specific compact inline distortion helpers (enable full inlining in hot LM loops).
+  template <bool NeedJac>
+  inline void distort_brown_conrady(double x, double y, double& xd, double& yd,
+                                    std::array<double, 4>* J_dist = nullptr) const noexcept {
+    const double x2 = x * x;
+    const double y2 = y * y;
+    const double xy = x * y;
+    const double r2 = x2 + y2;
+
+    const double num = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+    double c = num;
+    double dc_dr2 = 0.0;
+
+    if (k4 == 0.0 && k5 == 0.0 && k6 == 0.0) {
+      if constexpr (NeedJac) {
+        dc_dr2 = k1 + r2 * (2.0 * k2 + 3.0 * k3 * r2);
+      }
+    } else {
+      const double den = 1.0 + r2 * (k4 + r2 * (k5 + r2 * k6));
+      const double inv_den = (std::abs(den) > 1e-12) ? (1.0 / den) : 1.0;
+      c = num * inv_den;
+      if constexpr (NeedJac) {
+        const double dnum = k1 + r2 * (2.0 * k2 + 3.0 * k3 * r2);
+        const double dden = k4 + r2 * (2.0 * k5 + 3.0 * k6 * r2);
+        dc_dr2 = (dnum - c * dden) * inv_den;
+      }
+    }
+
+    xd = x * c + 2.0 * p1 * xy + p2 * (r2 + 2.0 * x2);
+    yd = y * c + p1 * (r2 + 2.0 * y2) + 2.0 * p2 * xy;
+
+    if constexpr (NeedJac) {
+      const double two_dc = 2.0 * dc_dr2;
+      const double dxd_dx = c + x2 * two_dc + 2.0 * p1 * y + 6.0 * p2 * x;
+      const double dxd_dy = xy * two_dc + 2.0 * p1 * x + 2.0 * p2 * y;
+      const double dyd_dy = c + y2 * two_dc + 6.0 * p1 * y + 2.0 * p2 * x;
+      (*J_dist) = {dxd_dx, dxd_dy, dxd_dy, dyd_dy};
+    }
+  }
+
+  template <bool NeedJac>
+  inline void distort_kannala_brandt(double x, double y, double& xd, double& yd,
+                                     std::array<double, 4>* J_dist = nullptr) const noexcept {
+    const double x2 = x * x;
+    const double y2 = y * y;
+    const double r2 = x2 + y2;
+    const double fk1 = fisheye_k[0];
+    const double fk2 = fisheye_k[1];
+    const double fk3 = fisheye_k[2];
+    const double fk4 = fisheye_k[3];
+
+    if (r2 < 1e-16) {
+      // Smooth Taylor expansion around the optical axis (r -> 0).
+      const double s = 1.0 + (fk1 - 1.0 / 3.0) * r2;
+      xd = s * x;
+      yd = s * y;
+      if constexpr (NeedJac) {
+        const double alpha = 2.0 * (fk1 - 1.0 / 3.0);
+        const double axy = alpha * x * y;
+        (*J_dist) = {s + alpha * x2, axy, axy, s + alpha * y2};
+      }
+      return;
+    }
+
+    const double r = std::sqrt(r2);
+    const double inv_r = 1.0 / r;
+    const double theta = std::atan(r);
+    const double t2 = theta * theta;
+
+    const double theta_d =
+        theta * (1.0 + t2 * (fk1 + t2 * (fk2 + t2 * (fk3 + t2 * fk4))));
+    const double s = theta_d * inv_r;
+    xd = s * x;
+    yd = s * y;
+
+    if constexpr (NeedJac) {
+      const double dtheta_d_dtheta =
+          1.0 + t2 * (3.0 * fk1 + t2 * (5.0 * fk2 + t2 * (7.0 * fk3 + t2 * 9.0 * fk4)));
+      const double dtheta_dr = 1.0 / (1.0 + r2);
+      const double alpha = (dtheta_d_dtheta * dtheta_dr - s) * (inv_r * inv_r);
+      const double axy = alpha * x * y;
+      (*J_dist) = {s + alpha * x2, axy, axy, s + alpha * y2};
+    }
+  }
+
   // Apply lens distortion to normalized coordinates (x, y) -> (xd, yd)
   // and optionally compute the exact 2x2 Jacobian d(xd, yd)/d(x, y) row-major.
   inline void distort_normalized(double x, double y, double& xd, double& yd,
@@ -155,79 +240,24 @@ struct CameraModel {
     }
 
     if (distortion_model == DistortionModel::BrownConrady) {
-      const double x2 = x * x;
-      const double y2 = y * y;
-      const double xy = x * y;
-      const double r2 = x2 + y2;
-      const double r4 = r2 * r2;
-      const double r6 = r4 * r2;
-
-      const double num = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
-      const double den = 1.0 + k4 * r2 + k5 * r4 + k6 * r6;
-      const double inv_den = (std::abs(den) > 1e-12) ? (1.0 / den) : 1.0;
-      const double c = num * inv_den;
-
-      xd = x * c + 2.0 * p1 * xy + p2 * (r2 + 2.0 * x2);
-      yd = y * c + p1 * (r2 + 2.0 * y2) + 2.0 * p2 * xy;
-
       if (J_dist) {
-        const double dnum = k1 + 2.0 * k2 * r2 + 3.0 * k3 * r4;
-        const double dden = k4 + 2.0 * k5 * r2 + 3.0 * k6 * r4;
-        const double dc_dr2 = (dnum * den - num * dden) * (inv_den * inv_den);
-
-        const double dxd_dx = c + 2.0 * x2 * dc_dr2 + 2.0 * p1 * y + 6.0 * p2 * x;
-        const double dxd_dy = 2.0 * xy * dc_dr2 + 2.0 * p1 * x + 2.0 * p2 * y;
-        const double dyd_dx = dxd_dy;
-        const double dyd_dy = c + 2.0 * y2 * dc_dr2 + 6.0 * p1 * y + 2.0 * p2 * x;
-        (*J_dist) = {dxd_dx, dxd_dy, dyd_dx, dyd_dy};
+        distort_brown_conrady<true>(x, y, xd, yd, J_dist);
+      } else {
+        distort_brown_conrady<false>(x, y, xd, yd, nullptr);
       }
       return;
     }
-
-    // DistortionModel::KannalaBrandt
-    const double r2 = x * x + y * y;
-    const double fk1 = fisheye_k[0];
-    const double fk2 = fisheye_k[1];
-    const double fk3 = fisheye_k[2];
-    const double fk4 = fisheye_k[3];
-
-    if (r2 < 1e-16) {
-      // Smooth Taylor expansion around the optical axis (r -> 0).
-      const double s = 1.0 + (fk1 - 1.0 / 3.0) * r2;
-      xd = s * x;
-      yd = s * y;
-      if (J_dist) {
-        const double alpha = 2.0 * (fk1 - 1.0 / 3.0);
-        (*J_dist) = {s + alpha * x * x, alpha * x * y,
-                     alpha * x * y, s + alpha * y * y};
-      }
-      return;
-    }
-
-    const double r = std::sqrt(r2);
-    const double theta = std::atan(r);
-    const double t2 = theta * theta;
-    const double t4 = t2 * t2;
-    const double t6 = t4 * t2;
-    const double t8 = t4 * t4;
-
-    const double theta_d = theta * (1.0 + fk1 * t2 + fk2 * t4 + fk3 * t6 + fk4 * t8);
-    const double s = theta_d / r;
-    xd = s * x;
-    yd = s * y;
 
     if (J_dist) {
-      const double dtheta_d_dtheta =
-          1.0 + 3.0 * fk1 * t2 + 5.0 * fk2 * t4 + 7.0 * fk3 * t6 + 9.0 * fk4 * t8;
-      const double dtheta_dr = 1.0 / (1.0 + r2);
-      const double alpha = (dtheta_d_dtheta * dtheta_dr - s) / r2;
-      (*J_dist) = {s + alpha * x * x, alpha * x * y,
-                   alpha * x * y, s + alpha * y * y};
+      distort_kannala_brandt<true>(x, y, xd, yd, J_dist);
+    } else {
+      distort_kannala_brandt<false>(x, y, xd, yd, nullptr);
     }
   }
 
-  // Project a 3D point X_cam = (X, Y, Z) in camera coordinates to distorted pixel (u, v).
-  inline ProjectionResult project(const std::array<double, 3>& X_cam) const noexcept {
+  // Compile-time distortion-model specialized projection (hoists model branch out of loops).
+  template <DistortionModel Model>
+  inline ProjectionResult project_model(const std::array<double, 3>& X_cam) const noexcept {
     ProjectionResult res;
     const double Z = X_cam[2];
     if (!(Z > 1e-9)) {
@@ -237,17 +267,26 @@ struct CameraModel {
     const double inv_z = 1.0 / Z;
     const double x = X_cam[0] * inv_z;
     const double y = X_cam[1] * inv_z;
-    double xd = 0.0, yd = 0.0;
-    distort_normalized(x, y, xd, yd, nullptr);
-    res.u = fx * xd + cx;
-    res.v = fy * yd + cy;
+    if constexpr (Model == DistortionModel::None) {
+      res.u = fx * x + cx;
+      res.v = fy * y + cy;
+    } else if constexpr (Model == DistortionModel::BrownConrady) {
+      double xd = 0.0, yd = 0.0;
+      distort_brown_conrady<false>(x, y, xd, yd, nullptr);
+      res.u = fx * xd + cx;
+      res.v = fy * yd + cy;
+    } else {
+      double xd = 0.0, yd = 0.0;
+      distort_kannala_brandt<false>(x, y, xd, yd, nullptr);
+      res.u = fx * xd + cx;
+      res.v = fy * yd + cy;
+    }
     res.valid = std::isfinite(res.u) && std::isfinite(res.v);
     return res;
   }
 
-  // Project a 3D point X_cam = (X, Y, Z) and compute the exact analytic 2x3 Jacobian
-  // d(u, v) / d(X, Y, Z) including full lens distortion chain rule.
-  inline ProjectionWithJacobian project_with_jacobian(
+  template <DistortionModel Model>
+  inline ProjectionWithJacobian project_model_with_jacobian(
       const std::array<double, 3>& X_cam) const noexcept {
     ProjectionWithJacobian res;
     const double Z = X_cam[2];
@@ -259,29 +298,67 @@ struct CameraModel {
     const double x = X_cam[0] * inv_z;
     const double y = X_cam[1] * inv_z;
 
-    double xd = 0.0, yd = 0.0;
-    std::array<double, 4> Jd{};
-    distort_normalized(x, y, xd, yd, &Jd);
+    if constexpr (Model == DistortionModel::None) {
+      res.u = fx * x + cx;
+      res.v = fy * y + cy;
+      const double fx_iz = fx * inv_z;
+      const double fy_iz = fy * inv_z;
+      res.jacobian[0] = fx_iz;
+      res.jacobian[1] = 0.0;
+      res.jacobian[2] = -fx_iz * x;
+      res.jacobian[3] = 0.0;
+      res.jacobian[4] = fy_iz;
+      res.jacobian[5] = -fy_iz * y;
+    } else {
+      double xd = 0.0, yd = 0.0;
+      std::array<double, 4> Jd{};
+      if constexpr (Model == DistortionModel::BrownConrady) {
+        distort_brown_conrady<true>(x, y, xd, yd, &Jd);
+      } else {
+        distort_kannala_brandt<true>(x, y, xd, yd, &Jd);
+      }
+      res.u = fx * xd + cx;
+      res.v = fy * yd + cy;
 
-    res.u = fx * xd + cx;
-    res.v = fy * yd + cy;
+      const double du_dx = fx * Jd[0];
+      const double du_dy = fx * Jd[1];
+      const double dv_dx = fy * Jd[2];
+      const double dv_dy = fy * Jd[3];
 
-    // d(u, v)/d(x, y) = diag(fx, fy) * Jd
-    const double du_dx = fx * Jd[0];
-    const double du_dy = fx * Jd[1];
-    const double dv_dx = fy * Jd[2];
-    const double dv_dy = fy * Jd[3];
-
-    // d(x, y)/d(X, Y, Z) = [[1/Z, 0, -x/Z], [0, 1/Z, -y/Z]]
-    res.jacobian[0] = du_dx * inv_z;
-    res.jacobian[1] = du_dy * inv_z;
-    res.jacobian[2] = -(du_dx * x + du_dy * y) * inv_z;
-    res.jacobian[3] = dv_dx * inv_z;
-    res.jacobian[4] = dv_dy * inv_z;
-    res.jacobian[5] = -(dv_dx * x + dv_dy * y) * inv_z;
+      res.jacobian[0] = du_dx * inv_z;
+      res.jacobian[1] = du_dy * inv_z;
+      res.jacobian[2] = -(du_dx * x + du_dy * y) * inv_z;
+      res.jacobian[3] = dv_dx * inv_z;
+      res.jacobian[4] = dv_dy * inv_z;
+      res.jacobian[5] = -(dv_dx * x + dv_dy * y) * inv_z;
+    }
 
     res.valid = std::isfinite(res.u) && std::isfinite(res.v);
     return res;
+  }
+
+  // Project a 3D point X_cam = (X, Y, Z) in camera coordinates to distorted pixel (u, v).
+  inline ProjectionResult project(const std::array<double, 3>& X_cam) const noexcept {
+    if (distortion_model == DistortionModel::None) {
+      return project_model<DistortionModel::None>(X_cam);
+    }
+    if (distortion_model == DistortionModel::BrownConrady) {
+      return project_model<DistortionModel::BrownConrady>(X_cam);
+    }
+    return project_model<DistortionModel::KannalaBrandt>(X_cam);
+  }
+
+  // Project a 3D point X_cam = (X, Y, Z) and compute the exact analytic 2x3 Jacobian
+  // d(u, v) / d(X, Y, Z) including full lens distortion chain rule.
+  inline ProjectionWithJacobian project_with_jacobian(
+      const std::array<double, 3>& X_cam) const noexcept {
+    if (distortion_model == DistortionModel::None) {
+      return project_model_with_jacobian<DistortionModel::None>(X_cam);
+    }
+    if (distortion_model == DistortionModel::BrownConrady) {
+      return project_model_with_jacobian<DistortionModel::BrownConrady>(X_cam);
+    }
+    return project_model_with_jacobian<DistortionModel::KannalaBrandt>(X_cam);
   }
 
   // Unproject a distorted pixel (u, v) to a normalized camera ray (x_n, y_n, 1.0)
@@ -297,42 +374,50 @@ struct CameraModel {
     }
 
     if (distortion_model == DistortionModel::KannalaBrandt) {
-      const double rd = std::hypot(xd_target, yd_target);
-      if (rd < 1e-14) {
+      const double rd2 = xd_target * xd_target + yd_target * yd_target;
+      if (rd2 < 1e-28) {
         return {xd_target, yd_target, 1.0};
       }
+      const double rd = std::sqrt(rd2);
       const double fk1 = fisheye_k[0];
       const double fk2 = fisheye_k[1];
       const double fk3 = fisheye_k[2];
       const double fk4 = fisheye_k[3];
 
-      // Solve theta * (1 + fk1*t^2 + fk2*t^4 + fk3*t^6 + fk4*t^8) = rd via damped Newton.
-      // Clamp theta < pi/2 - eps so tan(theta) stays finite for z=1 ray representation.
+      // Solve theta * (1 + fk1*t^2 + fk2*t^4 + fk3*t^6 + fk4*t^8) = rd via Newton
+      // with single-evaluation reuse (backtracking only if full step does not decrease |f|).
       constexpr double kMaxTheta = 1.565;  // ~89.67 deg half-FOV (179.3 deg full FOV)
       double theta = std::clamp(rd, 0.0, 1.45);
+      double t2 = theta * theta;
+      double f = theta * (1.0 + t2 * (fk1 + t2 * (fk2 + t2 * (fk3 + t2 * fk4)))) - rd;
+
       for (int iter = 0; iter < max_iters; ++iter) {
-        const double t2 = theta * theta;
-        const double t4 = t2 * t2;
-        const double t6 = t4 * t2;
-        const double t8 = t4 * t4;
-        const double f = theta * (1.0 + fk1 * t2 + fk2 * t4 + fk3 * t6 + fk4 * t8) - rd;
-        if (std::abs(f) < tol) break;
-        const double df = 1.0 + 3.0 * fk1 * t2 + 5.0 * fk2 * t4 + 7.0 * fk3 * t6 +
-                          9.0 * fk4 * t8;
-        if (std::abs(df) < 1e-12) break;
-        double step = f / df;
-        // Backtracking line search to guarantee monotone decrease of |f|
-        double alpha = 1.0;
         const double abs_f = std::abs(f);
-        for (int ls = 0; ls < 12; ++ls) {
-          const double cand = std::clamp(theta - alpha * step, 0.0, kMaxTheta);
-          const double ct2 = cand * cand;
-          const double ct4 = ct2 * ct2;
-          const double ct6 = ct4 * ct2;
-          const double ct8 = ct4 * ct4;
-          const double cf = cand * (1.0 + fk1 * ct2 + fk2 * ct4 + fk3 * ct6 + fk4 * ct8) - rd;
+        if (abs_f < tol) break;
+        const double df =
+            1.0 + t2 * (3.0 * fk1 + t2 * (5.0 * fk2 + t2 * (7.0 * fk3 + t2 * 9.0 * fk4)));
+        if (std::abs(df) < 1e-12) break;
+
+        const double step = f / df;
+        double cand = std::clamp(theta - step, 0.0, kMaxTheta);
+        double ct2 = cand * cand;
+        double cf = cand * (1.0 + ct2 * (fk1 + ct2 * (fk2 + ct2 * (fk3 + ct2 * fk4)))) - rd;
+        if (std::abs(cf) < abs_f) {
+          theta = cand;
+          t2 = ct2;
+          f = cf;
+          continue;
+        }
+        // Backtracking line search if full Newton step overshot.
+        double alpha = 0.5;
+        for (int ls = 0; ls < 11; ++ls) {
+          cand = std::clamp(theta - alpha * step, 0.0, kMaxTheta);
+          ct2 = cand * cand;
+          cf = cand * (1.0 + ct2 * (fk1 + ct2 * (fk2 + ct2 * (fk3 + ct2 * fk4)))) - rd;
           if (std::abs(cf) < abs_f || alpha < 1e-4) {
             theta = cand;
+            t2 = ct2;
+            f = cf;
             break;
           }
           alpha *= 0.5;
@@ -343,46 +428,87 @@ struct CameraModel {
       return {xd_target * scale, yd_target * scale, 1.0};
     }
 
-    // DistortionModel::BrownConrady: damped 2D Newton-Raphson with backtracking line search.
+    // DistortionModel::BrownConrady: direct 2x2 Cramer Newton with single-evaluation reuse
+    // and damped Gauss-Newton backtracking fallback for extreme/near-folding distortion.
+    const double tol2 = tol * tol;
     double x = xd_target;
     double y = yd_target;
 
-    // Gentle radial warm-start when initial residual is large (strong wide-angle barrel/pincushion)
-    {
-      double xd0 = 0.0, yd0 = 0.0;
-      distort_normalized(x, y, xd0, yd0, nullptr);
-      const double err0 = std::hypot(xd0 - xd_target, yd0 - yd_target);
-      if (err0 > 0.25) {
-        const double r2 = x * x + y * y;
-        const double r4 = r2 * r2;
-        const double r6 = r4 * r2;
-        const double num = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
-        const double den = 1.0 + k4 * r2 + k5 * r4 + k6 * r6;
-        if (std::abs(num) > 0.1 && std::abs(den) > 0.1) {
-          const double inv_c = std::clamp(den / num, 0.25, 4.0);
-          const double xc = xd_target * inv_c;
-          const double yc = yd_target * inv_c;
-          double xdc = 0.0, ydc = 0.0;
-          distort_normalized(xc, yc, xdc, ydc, nullptr);
-          if (std::hypot(xdc - xd_target, ydc - yd_target) < err0) {
-            x = xc;
-            y = yc;
-          }
+    double xd = 0.0, yd = 0.0;
+    std::array<double, 4> J{};
+    distort_brown_conrady<true>(x, y, xd, yd, &J);
+    double rx = xd - xd_target;
+    double ry = yd - yd_target;
+    double err2 = rx * rx + ry * ry;
+
+    // Gentle radial warm-start when initial residual is large (strong wide-angle barrel/pincushion).
+    if (err2 > 0.0625) {  // 0.25^2
+      const double r2 = x * x + y * y;
+      const double num = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+      const double den = (k4 == 0.0 && k5 == 0.0 && k6 == 0.0)
+                             ? 1.0
+                             : (1.0 + r2 * (k4 + r2 * (k5 + r2 * k6)));
+      if (std::abs(num) > 0.1 && std::abs(den) > 0.1) {
+        const double inv_c = std::clamp(den / num, 0.25, 4.0);
+        const double xc = xd_target * inv_c;
+        const double yc = yd_target * inv_c;
+        double xdc = 0.0, ydc = 0.0;
+        distort_brown_conrady<false>(xc, yc, xdc, ydc, nullptr);
+        const double rxc = xdc - xd_target;
+        const double ryc = ydc - yd_target;
+        const double errc2 = rxc * rxc + ryc * ryc;
+        if (errc2 < err2) {
+          x = xc;
+          y = yc;
+          distort_brown_conrady<true>(x, y, xd, yd, &J);
+          rx = xd - xd_target;
+          ry = yd - yd_target;
+          err2 = rx * rx + ry * ry;
         }
       }
     }
 
     double damping = 1e-12;
     for (int iter = 0; iter < max_iters; ++iter) {
-      double xd = 0.0, yd = 0.0;
-      std::array<double, 4> J{};
-      distort_normalized(x, y, xd, yd, &J);
-      const double rx = xd - xd_target;
-      const double ry = yd - yd_target;
-      const double err2 = rx * rx + ry * ry;
-      if (err2 < tol * tol) break;
+      if (err2 < tol2) break;
 
-      // Damped Gauss-Newton / Newton step: (J^T J + lambda I) dx = -J^T r
+      // Fast path: direct 2x2 Cramer Newton step J * [dx, dy]^T = -[rx, ry]^T.
+      const double det_j = J[0] * J[3] - J[1] * J[2];
+      if (std::abs(det_j) > 1e-10) {
+        const double inv_det = 1.0 / det_j;
+        const double dx = -(J[3] * rx - J[1] * ry) * inv_det;
+        const double dy = -(-J[2] * rx + J[0] * ry) * inv_det;
+        const double step2 = dx * dx + dy * dy;
+        const double xn = x + dx;
+        const double yn = y + dy;
+        // Skip final Jacobian evaluation when quadratic Newton step is already below tol.
+        if (step2 < tol2 && err2 < 1e-12) {
+          x = xn;
+          y = yn;
+          break;
+        }
+        double xdn = 0.0, ydn = 0.0;
+        std::array<double, 4> Jn{};
+        distort_brown_conrady<true>(xn, yn, xdn, ydn, &Jn);
+        const double nrx = xdn - xd_target;
+        const double nry = ydn - yd_target;
+        const double nerr2 = nrx * nrx + nry * nry;
+        if (nerr2 < err2) {
+          x = xn;
+          y = yn;
+          xd = xdn;
+          yd = ydn;
+          J = Jn;
+          rx = nrx;
+          ry = nry;
+          err2 = nerr2;
+          damping = std::max(damping * 0.2, 1e-12);
+          if (step2 < tol2) break;
+          continue;
+        }
+      }
+
+      // Robust fallback: damped Gauss-Newton + backtracking line search.
       const double h00 = J[0] * J[0] + J[2] * J[2] + damping;
       const double h01 = J[0] * J[1] + J[2] * J[3];
       const double h11 = J[1] * J[1] + J[3] * J[3] + damping;
@@ -393,8 +519,9 @@ struct CameraModel {
         damping = std::max(damping * 10.0, 1e-6);
         continue;
       }
-      const double dx = -(h11 * g0 - h01 * g1) / det;
-      const double dy = -(-h01 * g0 + h00 * g1) / det;
+      const double inv_det = 1.0 / det;
+      const double dx = -(h11 * g0 - h01 * g1) * inv_det;
+      const double dy = -(-h01 * g0 + h00 * g1) * inv_det;
 
       bool accepted = false;
       double alpha = 1.0;
@@ -402,12 +529,17 @@ struct CameraModel {
         const double xn = x + alpha * dx;
         const double yn = y + alpha * dy;
         double xdn = 0.0, ydn = 0.0;
-        distort_normalized(xn, yn, xdn, ydn, nullptr);
+        distort_brown_conrady<false>(xn, yn, xdn, ydn, nullptr);
         const double nrx = xdn - xd_target;
         const double nry = ydn - yd_target;
-        if (nrx * nrx + nry * nry < err2) {
+        const double nerr2 = nrx * nrx + nry * nry;
+        if (nerr2 < err2) {
           x = xn;
           y = yn;
+          distort_brown_conrady<true>(x, y, xd, yd, &J);
+          rx = xd - xd_target;
+          ry = yd - yd_target;
+          err2 = rx * rx + ry * ry;
           damping = std::max(damping * 0.2, 1e-12);
           accepted = true;
           break;
@@ -417,7 +549,7 @@ struct CameraModel {
       if (!accepted) {
         damping = std::min(std::max(damping * 10.0, 1e-6), 1e6);
       }
-      if (std::hypot(alpha * dx, alpha * dy) < tol) break;
+      if ((alpha * dx) * (alpha * dx) + (alpha * dy) * (alpha * dy) < tol2) break;
     }
 
     return {x, y, 1.0};

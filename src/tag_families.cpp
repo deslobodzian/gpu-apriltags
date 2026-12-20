@@ -1,6 +1,7 @@
 #include "gpu_apriltags/tag_families.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 
@@ -777,6 +778,126 @@ const TagFamilySpec& make_tagStandard41h12() {
   return spec;
 }
 
+// Compute exact 90-degree CW rotation permutation matching apriltag.c::rotate90
+// in O(nbits) time via a compact 16x16 coordinate LUT (falling back to O(nbits^2)
+// only if a custom family places bits outside [-4, 11]).
+void compute_rot90_perm(uint32_t nbits,
+                        uint32_t width_at_border,
+                        const std::vector<int8_t>& bit_x,
+                        const std::vector<int8_t>& bit_y,
+                        uint8_t* perm_out) noexcept {
+  constexpr int kOffset = 4;
+  constexpr int kGridDim = 16;
+  bool fits_lut = true;
+  for (uint32_t j = 0; j < nbits; ++j) {
+    const int gx = static_cast<int>(bit_x[j]) + kOffset;
+    const int gy = static_cast<int>(bit_y[j]) + kOffset;
+    if (static_cast<unsigned>(gx) >= kGridDim || static_cast<unsigned>(gy) >= kGridDim) {
+      fits_lut = false;
+      break;
+    }
+  }
+
+  const int wab = static_cast<int>(width_at_border);
+  bool geometric_ok = true;
+  if (fits_lut) {
+    uint8_t lut[kGridDim * kGridDim];
+    std::memset(lut, 0xFF, sizeof(lut));
+    for (uint32_t j = 0; j < nbits; ++j) {
+      const int gx = static_cast<int>(bit_x[j]) + kOffset;
+      const int gy = static_cast<int>(bit_y[j]) + kOffset;
+      lut[gy * kGridDim + gx] = static_cast<uint8_t>(j);
+    }
+    for (uint32_t i = 0; i < nbits; ++i) {
+      const int tx = wab - 1 - static_cast<int>(bit_y[i]) + kOffset;
+      const int ty = static_cast<int>(bit_x[i]) + kOffset;
+      if (static_cast<unsigned>(tx) >= kGridDim || static_cast<unsigned>(ty) >= kGridDim) {
+        geometric_ok = false;
+        break;
+      }
+      const uint8_t found = lut[ty * kGridDim + tx];
+      if (found == 0xFFu) {
+        geometric_ok = false;
+        break;
+      }
+      perm_out[i] = found;
+    }
+  } else {
+    for (uint32_t i = 0; i < nbits; ++i) {
+      const int tx = wab - 1 - static_cast<int>(bit_y[i]);
+      const int ty = static_cast<int>(bit_x[i]);
+      uint32_t found = nbits;
+      for (uint32_t j = 0; j < nbits; ++j) {
+        if (static_cast<int>(bit_x[j]) == tx && static_cast<int>(bit_y[j]) == ty) {
+          found = j;
+          break;
+        }
+      }
+      if (found == nbits) {
+        geometric_ok = false;
+        break;
+      }
+      perm_out[i] = static_cast<uint8_t>(found);
+    }
+  }
+
+  if (!geometric_ok) {
+    // Fallback to official AprilTag quadrant-shift convention.
+    const uint32_t p = (nbits % 4u == 1u) ? (nbits - 1u) : nbits;
+    const uint32_t q = p / 4u;
+    for (uint32_t i = 0; i < nbits; ++i) {
+      perm_out[i] = static_cast<uint8_t>((i < p) ? ((i + q) % p) : i);
+    }
+  }
+}
+
+using Rot90Perm = std::array<uint8_t, GPU_APRILTAG_MAX_TAG_BITS>;
+
+Rot90Perm build_rot90_perm(const TagFamilySpec& spec) noexcept {
+  Rot90Perm perm{};
+  compute_rot90_perm(spec.nbits, spec.width_at_border, spec.bit_x, spec.bit_y, perm.data());
+  return perm;
+}
+
+const Rot90Perm* find_cached_builtin_perm(const TagFamilySpec& spec) noexcept {
+  switch (spec.id) {
+    case TagFamilyId::Tag36h11: {
+      const auto& builtin = make_tag36h11();
+      if (&spec == &builtin) {
+        static const Rot90Perm perm = build_rot90_perm(builtin);
+        return &perm;
+      }
+      return nullptr;
+    }
+    case TagFamilyId::Tag25h9: {
+      const auto& builtin = make_tag25h9();
+      if (&spec == &builtin) {
+        static const Rot90Perm perm = build_rot90_perm(builtin);
+        return &perm;
+      }
+      return nullptr;
+    }
+    case TagFamilyId::Tag16h5: {
+      const auto& builtin = make_tag16h5();
+      if (&spec == &builtin) {
+        static const Rot90Perm perm = build_rot90_perm(builtin);
+        return &perm;
+      }
+      return nullptr;
+    }
+    case TagFamilyId::TagStandard41h12: {
+      const auto& builtin = make_tagStandard41h12();
+      if (&spec == &builtin) {
+        static const Rot90Perm perm = build_rot90_perm(builtin);
+        return &perm;
+      }
+      return nullptr;
+    }
+    default:
+      return nullptr;
+  }
+}
+
 }  // namespace
 
 GpuTagFamilyDesc TagFamilySpec::to_gpu_desc(uint32_t code_offset) const {
@@ -796,43 +917,13 @@ GpuTagFamilyDesc TagFamilySpec::to_gpu_desc(uint32_t code_offset) const {
   desc.min_hamming = min_hamming;
   desc.reversed_border = reversed_border ? 1u : 0u;
 
-  for (uint32_t i = 0; i < nbits; ++i) {
-    desc.bit_x[i] = bit_x[i];
-    desc.bit_y[i] = bit_y[i];
-  }
+  std::memcpy(desc.bit_x, bit_x.data(), nbits * sizeof(int8_t));
+  std::memcpy(desc.bit_y, bit_y.data(), nbits * sizeof(int8_t));
 
-  // Compute exact 90-degree rotation permutation matching apriltag.c::rotate90:
-  //   new_bit[i] = old_bit[rot90_perm[i]] (bit 0 = MSB, bit nbits-1 = LSB).
-  // First check if geometric 90-deg CW coordinate rotation in border-relative
-  // coordinates (x', y') = (width_at_border - 1 - y, x) gives a bijection;
-  // this matches apriltag.c::rotate90 identically for all built-in families
-  // and also supports arbitrary custom bit orderings.
-  const int wab = static_cast<int>(width_at_border);
-  bool geometric_ok = true;
-  for (uint32_t i = 0; i < nbits; ++i) {
-    const int tx = wab - 1 - static_cast<int>(bit_y[i]);
-    const int ty = static_cast<int>(bit_x[i]);
-    uint32_t found = nbits;
-    for (uint32_t j = 0; j < nbits; ++j) {
-      if (static_cast<int>(bit_x[j]) == tx && static_cast<int>(bit_y[j]) == ty) {
-        found = j;
-        break;
-      }
-    }
-    if (found == nbits) {
-      geometric_ok = false;
-      break;
-    }
-    desc.rot90_perm[i] = static_cast<uint8_t>(found);
-  }
-
-  if (!geometric_ok) {
-    // Fallback to official AprilTag quadrant-shift convention.
-    const uint32_t p = (nbits % 4u == 1u) ? (nbits - 1u) : nbits;
-    const uint32_t q = p / 4u;
-    for (uint32_t i = 0; i < nbits; ++i) {
-      desc.rot90_perm[i] = static_cast<uint8_t>((i < p) ? ((i + q) % p) : i);
-    }
+  if (const Rot90Perm* cached = find_cached_builtin_perm(*this)) {
+    std::memcpy(desc.rot90_perm, cached->data(), nbits * sizeof(uint8_t));
+  } else {
+    compute_rot90_perm(nbits, width_at_border, bit_x, bit_y, desc.rot90_perm);
   }
 
   return desc;
@@ -878,11 +969,27 @@ std::string_view family_id_to_name(TagFamilyId id) noexcept {
 }
 
 uint64_t rotate90_code(uint64_t code, const TagFamilySpec& spec) {
-  const GpuTagFamilyDesc desc = spec.to_gpu_desc(0);
+  const uint32_t nbits = spec.nbits;
+  if (nbits == 0 || nbits > GPU_APRILTAG_MAX_TAG_BITS) {
+    throw std::invalid_argument("TagFamilySpec::nbits out of supported range [1..64]");
+  }
+  if (spec.bit_x.size() != nbits || spec.bit_y.size() != nbits) {
+    throw std::invalid_argument("TagFamilySpec bit_x/bit_y size mismatch with nbits");
+  }
+
+  Rot90Perm local_perm{};
+  const uint8_t* perm = nullptr;
+  if (const Rot90Perm* cached = find_cached_builtin_perm(spec)) {
+    perm = cached->data();
+  } else {
+    compute_rot90_perm(nbits, spec.width_at_border, spec.bit_x, spec.bit_y, local_perm.data());
+    perm = local_perm.data();
+  }
+
+  const uint32_t top_bit = nbits - 1u;
   uint64_t out = 0;
-  for (uint32_t i = 0; i < desc.nbits; ++i) {
-    const uint32_t src_idx = desc.rot90_perm[i];
-    const uint64_t bit = (code >> (desc.nbits - 1u - src_idx)) & 1ULL;
+  for (uint32_t i = 0; i < nbits; ++i) {
+    const uint64_t bit = (code >> (top_bit - perm[i])) & 1ULL;
     out = (out << 1) | bit;
   }
   return out;
